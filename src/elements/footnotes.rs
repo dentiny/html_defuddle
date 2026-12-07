@@ -435,6 +435,20 @@ struct CollectState<'a> {
     count: u64,
 }
 
+/// A source paragraph or container identified by a footnote reader.
+struct FootnoteDefinition<'a> {
+    source: NodeRef<'a>,
+    marker: DefinitionMarker,
+}
+
+#[derive(Clone, Copy)]
+enum DefinitionMarker {
+    HtmlBook,
+    Word(i64),
+    GoogleDocs(i64),
+    ParagraphNumber(i64),
+}
+
 /// A numbered definition paragraph found by one of the loose-footnote heuristics.
 struct NumberedParagraph<'a> {
     num: i64,
@@ -869,27 +883,14 @@ impl<'a> FootnoteHandler<'a> {
     /// mis-collect surrounding paragraphs as footnote content (#296), so this explicit markup is
     /// handled first.
     fn try_data_type_footnotes(&mut self, element: &NodeRef<'a>, state: &mut CollectState<'a>) {
-        for def in qsa(element, &P_DATA_TYPE_FOOTNOTE) {
-            let id = dom_id(&def).to_lowercase();
-            if id.is_empty() {
-                continue;
-            }
-            let Some(content_div) = self.create("div") else {
-                continue;
-            };
-            let Some(clone) = self.clone_deep(&def) else {
-                continue;
-            };
-            // Strip the leading backlink marker (<sup><a href="#…-marker">K</a></sup>).
-            if let Some(marker) = clone.element_children().first().copied() {
-                if tag_name(&marker) == "sup" && qs(&marker, &A_HREF_HASH).is_some() {
-                    marker.remove_from_parent();
-                    trim_leading_whitespace(&clone);
-                }
-            }
-            content_div.append_child(&clone.id);
-            Self::add_footnote(state, &id, content_div, None);
-            self.pending_removals.push(def);
+        for source in qsa(element, &P_DATA_TYPE_FOOTNOTE) {
+            self.collect_definition(
+                state,
+                FootnoteDefinition {
+                    source,
+                    marker: DefinitionMarker::HtmlBook,
+                },
+            );
         }
     }
 
@@ -1045,100 +1046,54 @@ impl<'a> FootnoteHandler<'a> {
             get_href_fragment(Some(anchor))
         });
 
-        for (num, anchor) in pairs {
-            let original_id = format!("_ftn{num}");
-            if state.processed_ids.contains(&original_id) {
-                continue;
+        for (number, anchor) in pairs {
+            let source = anchor
+                .ancestors_it(None)
+                .take_while(|node| node.id != element.id)
+                .find(|node| matches!(tag_name(node).as_str(), "p" | "div" | "li"));
+            if let Some(source) = source {
+                self.collect_definition(
+                    state,
+                    FootnoteDefinition {
+                        source,
+                        marker: DefinitionMarker::Word(number),
+                    },
+                );
             }
-
-            let mut container = anchor.parent();
-            while let Some(c) = container {
-                if c.id == element.id {
-                    break;
-                }
-                let tag = tag_name(&c);
-                if tag == "p" || tag == "div" || tag == "li" {
-                    break;
-                }
-                container = c.parent();
-            }
-            let Some(container) = container else { continue };
-            if container.id == element.id {
-                continue;
-            }
-
-            let Some(clone) = self.clone_deep(&container) else {
-                continue;
-            };
-            if let Some(backref_anchor) = qs(&clone, &A_HREF_FTNREF) {
-                match closest_m(&backref_anchor, &SUP) {
-                    Some(wrap_sup) => wrap_sup.remove_from_parent(),
-                    None => backref_anchor.remove_from_parent(),
-                }
-            }
-
-            let Some(content_div) = self.create("div") else {
-                continue;
-            };
-            content_div.append_child(&clone.id);
-
-            Self::add_footnote(state, &original_id, content_div, Some(num.max(0) as u64));
-            self.pending_removals.push(container);
         }
     }
 
     /// Google Docs/Sites: `p[id^="ftnt"]` with back-link `a[href*="#ftnt_ref"]`.
     fn try_google_docs(&mut self, element: &NodeRef<'a>, state: &mut CollectState<'a>) {
-        let gdoc_pairs = numbered_exports(qsa(element, &P_ID_FTNT), &FTNT_RE, dom_id);
-        if gdoc_pairs.len() < 2 {
+        let pairs = numbered_exports(qsa(element, &P_ID_FTNT), &FTNT_RE, dom_id);
+        let [(_, first), _, ..] = pairs.as_slice() else {
             return;
-        }
-        for (num, el) in &gdoc_pairs {
-            let original_id = format!("ftnt{num}");
-            if state.processed_ids.contains(&original_id) {
-                continue;
-            }
-
-            let Some(clone) = self.clone_deep(el) else {
-                continue;
-            };
-            if let Some(back) = qs(&clone, &A_HREF_FTNT_REF) {
-                back.remove_from_parent();
-            }
-
-            let Some(content_div) = self.create("div") else {
-                continue;
-            };
-            content_div.append_child(&clone.id);
-
-            Self::add_footnote(state, &original_id, content_div, Some((*num).max(0) as u64));
-
-            // Remove the paragraph and its wrapper div.
-            self.pending_removals.push(*el);
-            if let Some(parent) = el.parent() {
-                if parent.id != element.id
-                    && tag_name(&parent) == "div"
-                    && parent.element_children().len() == 1
-                {
-                    self.pending_removals.push(parent);
-                }
-            }
-        }
-
-        // Remove "Footnotes" heading preceding the first footnote.
-        let first_el = gdoc_pairs[0].1;
-        let first_parent = first_el.parent();
-        let scan_from = match first_parent {
-            Some(p) if p.id != element.id && tag_name(&p) == "div" => p,
-            _ => first_el,
         };
-        if let Some(prev) = scan_from.prev_element_sibling() {
-            let heading_text = prev.text();
-            if is_heading_tag(&tag_name(&prev))
-                && FOOTNOTE_SECTION_RE.is_match(js_trim(&heading_text))
-            {
-                self.pending_removals.push(prev);
+        let wrapper = |source: &NodeRef<'a>| {
+            source
+                .parent()
+                .filter(|parent| parent.id != element.id && tag_name(parent) == "div")
+        };
+        for &(number, source) in &pairs {
+            if self.collect_definition(
+                state,
+                FootnoteDefinition {
+                    source,
+                    marker: DefinitionMarker::GoogleDocs(number),
+                },
+            ) {
+                self.pending_removals
+                    .extend(wrapper(&source).filter(|parent| parent.element_children().len() == 1));
             }
+        }
+
+        // The heading belongs to the whole block, even if a definition could not be read.
+        let first_block = wrapper(first).unwrap_or(*first);
+        if let Some(heading) = first_block.prev_element_sibling().filter(|previous| {
+            is_heading_tag(&tag_name(previous))
+                && FOOTNOTE_SECTION_RE.is_match(js_trim(&previous.text()))
+        }) {
+            self.pending_removals.push(heading);
         }
     }
 
@@ -1150,23 +1105,21 @@ impl<'a> FootnoteHandler<'a> {
         };
 
         let to_remove_set: HashSet<_> = to_remove.iter().map(|n| n.id).collect();
-        for i in 0..paragraphs.len() {
-            let def_para = paragraphs[i].el;
-            let next_def = paragraphs.get(i + 1).map(|p| p.el.id);
-
-            let Some(content_div) = self.strip_marker_and_wrap(&def_para) else {
+        let mut paragraphs = paragraphs.into_iter().peekable();
+        while let Some(paragraph) = paragraphs.next() {
+            let Some(content) = self.prepare_definition(
+                &paragraph.el,
+                DefinitionMarker::ParagraphNumber(paragraph.num),
+            ) else {
                 continue;
             };
-            let mut sibling = def_para.next_element_sibling();
-            while let Some(sib) = sibling {
-                if Some(sib.id) == next_def || !to_remove_set.contains(&sib.id) {
-                    break;
-                }
-                content_div.append_html(sib.html());
-                sibling = sib.next_element_sibling();
+            let next = paragraphs.peek().map(|p| p.el.id);
+            for sibling in following_elements(&paragraph.el)
+                .take_while(|node| Some(node.id) != next && to_remove_set.contains(&node.id))
+            {
+                content.append_html(sibling.html());
             }
-
-            Self::add_footnote(state, &paragraphs[i].num.to_string(), content_div, None);
+            Self::add_footnote(state, &paragraph.num.to_string(), content, None);
         }
 
         self.pending_removals.extend(to_remove);
@@ -1181,10 +1134,13 @@ impl<'a> FootnoteHandler<'a> {
             .into_iter()
             .filter_map(Self::numbered_paragraph)
         {
-            if let Some(content) = self.strip_marker_and_wrap(&np.el) {
-                Self::add_footnote(state, &np.num.to_string(), content, None);
-            }
-            self.pending_removals.push(np.el);
+            self.collect_definition(
+                state,
+                FootnoteDefinition {
+                    source: np.el,
+                    marker: DefinitionMarker::ParagraphNumber(np.num),
+                },
+            );
         }
     }
 
@@ -1210,16 +1166,12 @@ impl<'a> FootnoteHandler<'a> {
                 continue;
             }
 
-            // Definitions are either numbered paragraphs or an ordered list. `||` short-circuits,
-            // so the list branch only runs when the paragraph branch found nothing.
-            if !self.collect_section_paragraphs(&container, state)
-                && !self.collect_section_list(&container, state)
+            if self.collect_section_paragraphs(&container, state)
+                || self.collect_section_list(&container, state)
             {
-                continue;
+                self.pending_removals.push(container);
+                break;
             }
-
-            self.pending_removals.push(container);
-            break;
         }
     }
 
@@ -1315,21 +1267,20 @@ impl<'a> FootnoteHandler<'a> {
 
         let numbered_set: HashSet<_> = paragraphs.iter().map(|p| p.el.id).collect();
         for np in &paragraphs {
-            let Some(content_div) = self.strip_marker_and_wrap(&np.el) else {
+            let Some(content_div) =
+                self.prepare_definition(&np.el, DefinitionMarker::ParagraphNumber(np.num))
+            else {
                 continue;
             };
 
             // Collect subsequent siblings until the next numbered paragraph.
-            let mut sibling = np.el.next_element_sibling();
-            while let Some(sib) = sibling {
-                if numbered_set.contains(&sib.id) {
-                    break;
+            for sibling in
+                following_elements(&np.el).take_while(|node| !numbered_set.contains(&node.id))
+            {
+                if !js_trim(&sibling.text()).is_empty() {
+                    content_div.append_html(sibling.html());
                 }
-                if !js_trim(&sib.text()).is_empty() {
-                    content_div.append_html(sib.html());
-                }
-                self.pending_removals.push(sib);
-                sibling = sib.next_element_sibling();
+                self.pending_removals.push(sibling);
             }
 
             Self::add_footnote(state, &np.num.to_string(), content_div, None);
@@ -1379,27 +1330,68 @@ impl<'a> FootnoteHandler<'a> {
 
     // -- shared helpers -------------------------------------------------------------------------
 
-    /// Clone `el`, drop its leading marker element and wrap the result in a `<div>`.
-    ///
-    /// The *first element child* is removed unconditionally -- not only a `<sup>`. Every caller
-    /// has already run the element through [`Self::numbered_paragraph`], so that child is always
-    /// the marker.
-    fn strip_marker_and_wrap(&self, el: &NodeRef<'a>) -> Option<NodeRef<'a>> {
-        let content_div = self.create("div")?;
-        let clone = self.clone_deep(el)?;
-        if let Some(marker) = clone.element_children().first().copied() {
-            if is_bold_wrapped_sup(&marker) {
-                if let Some(inner) = marker.element_children().first().copied() {
-                    inner.remove_from_parent();
+    /// Record the prepared body and defer removal until inline references have been rewritten.
+    fn collect_definition(
+        &mut self,
+        state: &mut CollectState<'a>,
+        definition: FootnoteDefinition<'a>,
+    ) -> bool {
+        let FootnoteDefinition { source, marker } = definition;
+        let (id, number) = match marker {
+            DefinitionMarker::HtmlBook => (dom_id(&source).to_lowercase(), None),
+            DefinitionMarker::Word(n) => (format!("_ftn{n}"), Some(n.max(0) as u64)),
+            DefinitionMarker::GoogleDocs(n) => (format!("ftnt{n}"), Some(n.max(0) as u64)),
+            DefinitionMarker::ParagraphNumber(n) => (n.to_string(), None),
+        };
+        // Numbered exports leave later copies of the same ID in place.
+        if id.is_empty() || (number.is_some() && state.processed_ids.contains(&id)) {
+            return false;
+        }
+        if let Some(content) = self.prepare_definition(&source, marker) {
+            Self::add_footnote(state, &id, content, number);
+        } else if !matches!(marker, DefinitionMarker::ParagraphNumber(_)) {
+            return false;
+        }
+        // A marked paragraph is scheduled for removal even if its clone could not be made.
+        self.pending_removals.push(source);
+        true
+    }
+
+    /// Clone the body and remove the original label before wrapping it for the output list.
+    fn prepare_definition(
+        &self,
+        source: &NodeRef<'a>,
+        marker: DefinitionMarker,
+    ) -> Option<NodeRef<'a>> {
+        let content = self.create("div")?;
+        let clone = self.clone_deep(source)?;
+        let (label, trim_from) = match marker {
+            DefinitionMarker::HtmlBook => (
+                clone
+                    .first_element_child()
+                    .filter(|node| tag_name(node) == "sup" && qs(node, &A_HREF_HASH).is_some()),
+                Some(clone),
+            ),
+            DefinitionMarker::Word(_) => (
+                qs(&clone, &A_HREF_FTNREF).map(|anchor| closest_m(&anchor, &SUP).unwrap_or(anchor)),
+                None,
+            ),
+            DefinitionMarker::GoogleDocs(_) => (qs(&clone, &A_HREF_FTNT_REF), None),
+            DefinitionMarker::ParagraphNumber(_) => match clone.first_element_child() {
+                Some(label) if is_bold_wrapped_sup(&label) => {
+                    (label.first_element_child(), Some(label))
                 }
-                trim_leading_whitespace(&marker);
-            } else {
-                marker.remove_from_parent();
-                trim_leading_whitespace(&clone);
+                label => (label, Some(clone)),
+            },
+        };
+        if let Some(label) = label {
+            label.remove_from_parent();
+            if let Some(remainder) = trim_from {
+                trim_leading_whitespace(&remainder);
             }
         }
-        content_div.append_child(&clone.id);
-        Some(content_div)
+        content.append_child(&clone.id);
+        Some(content)
     }
 
     /// The footnote number an element leads with, or `None`.
@@ -1410,7 +1402,7 @@ impl<'a> FootnoteHandler<'a> {
     fn numbered_paragraph(el: NodeRef<'a>) -> Option<NumberedParagraph<'a>> {
         let first = el.first_child().filter(NodeRef::is_element)?;
         let marker = if is_bold_wrapped_sup(&first) {
-            first.element_children().into_iter().next()?
+            first.first_element_child()?
         } else if matches!(tag_name(&first).as_str(), "sup" | "strong") {
             first
         } else {
@@ -2298,6 +2290,10 @@ impl<'a> FootnoteHandler<'a> {
 // Free helpers that upstream keeps as private methods
 // ---------------------------------------------------------------------------------------------
 
+fn following_elements<'a>(node: &NodeRef<'a>) -> impl Iterator<Item = NodeRef<'a>> {
+    std::iter::successors(node.next_element_sibling(), NodeRef::next_element_sibling)
+}
+
 /// Drop leading whitespace from `parent`'s first child when that child is a text node.
 fn trim_leading_whitespace(parent: &NodeRef<'_>) {
     if let Some(first) = parent.first_child() {
@@ -2311,18 +2307,11 @@ fn trim_leading_whitespace(parent: &NodeRef<'_>) {
 
 /// True for `<b>`/`<strong>` whose only leading child is a `<sup>`.
 fn is_bold_wrapped_sup(el: &NodeRef<'_>) -> bool {
-    let tag = tag_name(el);
-    if tag != "b" && tag != "strong" {
-        return false;
-    }
-    // `el.firstChild === el.firstElementChild` -- the first child node must itself be the
-    // element, so a leading text node disqualifies the wrapper.
-    let (Some(first_child), Some(first_element)) =
-        (el.first_child(), el.element_children().first().copied())
-    else {
-        return false;
-    };
-    first_child.id == first_element.id && tag_name(&first_element) == "sup"
+    // A leading text node disqualifies the wrapper.
+    matches!(tag_name(el).as_str(), "b" | "strong")
+        && el
+            .first_child()
+            .is_some_and(|child| tag_name(&child) == "sup")
 }
 
 /// Child nodes grouped into runs delimited by `<br>`.
@@ -2662,6 +2651,55 @@ mod tests {
         assert!(
             !one_marker.contains(r#"id="footnotes""#),
             "single marker must not validate: {one_marker}"
+        );
+    }
+
+    #[test]
+    fn google_docs_preserves_export_numbers_and_leaves_duplicate_source_nodes() {
+        let html = run(r##"<div id="c"><p>Article text.</p>
+            <div id="first"><p id="ftnt7"><a href="#ftnt_ref7">7</a> First note.</p></div>
+            <div id="duplicate"><p id="ftnt7"><a href="#ftnt_ref7">7</a> Duplicate source.</p></div>
+            <h2>Footnotes</h2><div id="second"><p id="ftnt3"><a href="#ftnt_ref3">3</a> Other note.</p></div></div>"##);
+        let doc = Document::from(html.as_str());
+        let notes = doc.select("#footnotes li");
+        assert_eq!(notes.nodes().len(), 2, "{html}");
+        assert_eq!(dom_id(&notes.nodes()[0]), "fn:3");
+        assert_eq!(dom_id(&notes.nodes()[1]), "fn:7");
+        assert_eq!(js_trim(&notes.nodes()[1].text()), "First note.");
+        assert!(
+            doc.select(r##"#footnotes a[href^="#ftnt_ref"]"##)
+                .nodes()
+                .is_empty(),
+            "{html}"
+        );
+        assert!(
+            doc.select("#first, #second, #c h2").nodes().is_empty(),
+            "{html}"
+        );
+        assert_eq!(doc.select("#duplicate").nodes().len(), 1, "{html}");
+    }
+
+    #[test]
+    fn htmlbook_removes_both_source_paragraphs_but_keeps_the_first_definition() {
+        let html = run(
+            r##"<div id="c"><p>Claim <a data-type="noteref" href="#n">1</a>.</p>
+            <p data-type="footnote" id="n"><sup><a href="#marker">1</a></sup> First note.</p>
+            <p data-type="footnote" id="n">Duplicate note.</p></div>"##,
+        );
+        let doc = Document::from(html.as_str());
+        let notes = doc.select("#footnotes li");
+        assert_eq!(notes.nodes().len(), 1, "{html}");
+        assert!(notes.nodes()[0].text().starts_with("First note."), "{html}");
+        assert!(
+            doc.select(r##"#footnotes a[href="#marker"]"##)
+                .nodes()
+                .is_empty(),
+            "{html}"
+        );
+        assert!(!html.contains("Duplicate note."), "{html}");
+        assert!(
+            doc.select("#c > p[data-type=footnote]").nodes().is_empty(),
+            "{html}"
         );
     }
 
