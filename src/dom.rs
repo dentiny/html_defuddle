@@ -16,64 +16,17 @@
 
 use dom_query::{Document, Matcher, NodeId, NodeRef, Selection};
 use regex::Regex;
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use rustc_hash::FxHashMap;
 use std::sync::LazyLock;
 
 use crate::constants::{FOOTNOTE_INLINE_REFERENCES, FOOTNOTE_LIST_SELECTORS};
 
 static ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#?\w+;").unwrap());
 
-/// A map keyed by node, hashed with [`FxHasher`].
-pub(crate) type NodeMap<V> = HashMap<NodeId, V, BuildHasherDefault<FxHasher>>;
+/// A map keyed by node.
+pub(crate) type NodeMap<V> = FxHashMap<NodeId, V>;
 
-/// A map keyed by string, hashed with [`FxHasher`] and looked up by `&str`.
-type StrMap<V> = HashMap<String, V, BuildHasherDefault<FxHasher>>;
-
-/// rustc's Fx hash: a rotate, an xor and a multiply per eight bytes.
-///
-/// For the maps here SipHash's resistance to chosen keys buys nothing -- every key is a selector
-/// table's or a node id, and a page's strings only ever look up -- while its cost was most of
-/// what a lookup cost.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct FxHasher(u64);
-
-impl FxHasher {
-    #[inline]
-    fn add(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            self.add(u64::from_le_bytes(*chunk));
-        }
-        if !rest.is_empty() {
-            let mut last = [0u8; 8];
-            last[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(last));
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, n: u8) {
-        self.add(u64::from(n));
-    }
-
-    #[inline]
-    fn write_usize(&mut self, n: usize) {
-        self.add(n as u64);
-    }
-}
+type StrMap<V> = FxHashMap<String, V>;
 
 /// Nearest ancestor-or-self matching `selector`, mirroring `Element.closest()`.
 pub fn closest<'a>(node: &NodeRef<'a>, selector: &str) -> Option<NodeRef<'a>> {

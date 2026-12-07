@@ -69,7 +69,9 @@ dependencies = [
  "mathema",
  "memchr",
  "parse-srcset",
+ "percent-encoding",
  "regex",
+ "rustc-hash",
  "serde_json",
  "url",
 ]

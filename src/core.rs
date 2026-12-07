@@ -9,15 +9,12 @@
 //! few flags are still inert. See the crate README for the roadmap.
 
 use dom_query::{Document, Matcher, NodeId, NodeRef};
+use rustc_hash::FxHashMap;
 use std::cell::OnceCell;
-use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
 use std::sync::LazyLock;
 
 use crate::constants::{ENTRY_POINT_ELEMENTS, HIDDEN_EXACT_SKIP_SELECTOR};
-use crate::dom::{
-    class_name, compile, count_html_words, count_words, element_names_any, tag_name, FxHasher,
-};
+use crate::dom::{class_name, compile, count_html_words, count_words, element_names_any, tag_name};
 use crate::removals;
 use crate::removals::scoring::{EntryTable, ScoreIndex};
 
@@ -325,7 +322,7 @@ fn entry_candidates(doc: &Document) -> (ScoreIndex<'_>, Vec<Candidate<'_>>) {
         }
     };
     // A node two entry points match is scored once.
-    let mut scores: HashMap<usize, f64, BuildHasherDefault<FxHasher>> = HashMap::default();
+    let mut scores: FxHashMap<usize, f64> = FxHashMap::default();
     let mut candidates = Vec::new();
     for ((priority, _), places) in ENTRY_POINTS.iter().zip(found.iter()) {
         for &place in places {

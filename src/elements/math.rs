@@ -17,6 +17,8 @@
 //! * "Clone, mutate the clone, serialize" becomes `to_fragment()` (a real deep copy) plus the
 //!   same mutation; see [`serialize_normalized_mathml`].
 
+use percent_encoding::percent_decode_str;
+
 use crate::dom::{attr_eq, select_all_optional as query_all, select_first_optional as query_first};
 use crate::text::JS_WHITESPACE_CLASS;
 use crate::text::{escape_attr, escape_text, is_js_whitespace, js_trim};
@@ -334,20 +336,18 @@ fn matches_opt(node: &NodeRef<'_>, matcher: &Option<Matcher>) -> bool {
 /// Percent-escapes decode to bytes and the result must be valid UTF-8, matching the spec's two
 /// failure modes (a truncated or non-hex escape, and an ill-formed UTF-8 sequence).
 fn decode_uri_component(raw: &str) -> Option<String> {
+    // The generic decoder passes malformed escapes through. JavaScript rejects them.
     let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = raw.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+    for offset in memchr::memchr_iter(b'%', bytes) {
+        let hex = bytes.get(offset + 1..offset + 3)?;
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
         }
     }
-    String::from_utf8(out).ok()
+    percent_decode_str(raw)
+        .decode_utf8()
+        .ok()
+        .map(|value| value.into_owned())
 }
 
 // --- NFKC (the part of it math needs) ---------------------------------------
@@ -2911,6 +2911,17 @@ mod tests {
 
     fn parse(html: &str) -> Document {
         Document::from(html)
+    }
+
+    #[test]
+    fn uri_component_decoding_requires_hexadecimal_escapes_and_utf8() {
+        assert_eq!(
+            decode_uri_component("%5Calpha+%CF%80").as_deref(),
+            Some(r"\alpha+π")
+        );
+        for invalid in ["%", "%2", "%GG", "%+a", "%C3%28", "%FF"] {
+            assert_eq!(decode_uri_component(invalid), None, "{invalid}");
+        }
     }
 
     /// The whole point of `math.full.ts`: MathJax's SVG output carries the formula only as
