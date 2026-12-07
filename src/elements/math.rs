@@ -18,6 +18,7 @@
 //!   same mutation; see [`serialize_normalized_mathml`].
 
 use percent_encoding::percent_decode_str;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::dom::{attr_eq, select_all_optional as query_all, select_first_optional as query_first};
 use crate::text::JS_WHITESPACE_CLASS;
@@ -86,34 +87,6 @@ const MJX_DROP_TAGS: &[&str] = &[
 /// runs over crawl data where deliberately-nested markup turns up. Genuine formula nesting is an
 /// order of magnitude below this, so the guard is unreachable for real MathJax output.
 const MAX_MJX_DEPTH: usize = 256;
-
-/// Greek letters in the order the Mathematical Alphanumeric Symbols block lays them out:
-/// 24 capitals with the capital-theta *symbol* wedged into Theta's variant slot, then nabla,
-/// then 25 smalls (final sigma included), then partial-differential and six variant letters.
-const MATH_GREEK: [char; 58] = [
-    'Α', 'Β', 'Γ', 'Δ', 'Ε', 'Ζ', 'Η', 'Θ', 'Ι', 'Κ', 'Λ', 'Μ', 'Ν', 'Ξ', 'Ο', 'Π', 'Ρ', 'ϴ', 'Σ',
-    'Τ', 'Υ', 'Φ', 'Χ', 'Ψ', 'Ω', '∇', 'α', 'β', 'γ', 'δ', 'ε', 'ζ', 'η', 'θ', 'ι', 'κ', 'λ', 'μ',
-    'ν', 'ξ', 'ο', 'π', 'ρ', 'ς', 'σ', 'τ', 'υ', 'φ', 'χ', 'ψ', 'ω', '∂', 'ϵ', 'ϑ', 'ϰ', 'ϕ', 'ϱ',
-    'ϖ',
-];
-
-/// Start of each 52-codepoint Latin alphabet (A-Z then a-z) in U+1D400..U+1D7FF.
-const MATH_LATIN_STARTS: [u32; 13] = [
-    0x1D400, 0x1D434, 0x1D468, 0x1D49C, 0x1D4D0, 0x1D504, 0x1D538, 0x1D56C, 0x1D5A0, 0x1D5D4,
-    0x1D608, 0x1D63C, 0x1D670,
-];
-
-/// Start of each 58-codepoint Greek alphabet in U+1D400..U+1D7FF.
-const MATH_GREEK_STARTS: [u32; 5] = [0x1D6A8, 0x1D6E2, 0x1D71C, 0x1D756, 0x1D790];
-
-/// Unassigned slots inside the Latin alphabets, whose letters live in Letterlike Symbols
-/// instead. NFKC leaves an unassigned codepoint alone, so the arithmetic below has to skip
-/// these rather than fold them to the letter the slot *would* have held.
-const MATH_ALPHA_HOLES: [u32; 24] = [
-    0x1D455, 0x1D49D, 0x1D4A0, 0x1D4A1, 0x1D4A3, 0x1D4A4, 0x1D4A7, 0x1D4A8, 0x1D4AD, 0x1D4BA,
-    0x1D4BC, 0x1D4C4, 0x1D506, 0x1D50B, 0x1D50C, 0x1D515, 0x1D51D, 0x1D53A, 0x1D53F, 0x1D545,
-    0x1D547, 0x1D548, 0x1D549, 0x1D551,
-];
 
 static MJX_NUM: LazyLock<Option<Matcher>> = LazyLock::new(|| compile("mjx-num"));
 static MJX_DEN: LazyLock<Option<Matcher>> = LazyLock::new(|| compile("mjx-den"));
@@ -350,105 +323,15 @@ fn decode_uri_component(raw: &str) -> Option<String> {
         .map(|value| value.into_owned())
 }
 
-// --- NFKC (the part of it math needs) ---------------------------------------
-
-/// Fold one Mathematical Alphanumeric Symbols codepoint to its NFKC target.
-fn math_alnum_fold(c: char) -> char {
-    let cp = c as u32;
-    if MATH_ALPHA_HOLES.contains(&cp) {
-        return c;
-    }
-    for start in MATH_LATIN_STARTS {
-        if (start..start + 52).contains(&cp) {
-            let i = cp - start;
-            let base = if i < 26 { 'A' as u32 } else { 'a' as u32 - 26 };
-            return char::from_u32(base + i).unwrap_or(c);
-        }
-    }
-    for start in MATH_GREEK_STARTS {
-        if (start..start + 58).contains(&cp) {
-            return MATH_GREEK[(cp - start) as usize];
-        }
-    }
-    match cp {
-        0x1D6A4 => 'ı',
-        0x1D6A5 => 'ȷ',
-        0x1D7CA => 'Ϝ',
-        0x1D7CB => 'ϝ',
-        0x1D7CE..=0x1D7FF => char::from_u32('0' as u32 + (cp - 0x1D7CE) % 10).unwrap_or(c),
-        _ => c,
-    }
-}
-
-/// Fold one Letterlike Symbols codepoint to its NFKC target, where that is a single character.
-fn letterlike_fold(c: char) -> char {
-    match c as u32 {
-        0x2102 => 'C',
-        0x2107 => 'Ɛ',
-        0x210A => 'g',
-        0x210B..=0x210D => 'H',
-        0x210E => 'h',
-        0x210F => 'ħ',
-        0x2110 | 0x2111 => 'I',
-        0x2112 => 'L',
-        0x2113 => 'l',
-        0x2115 => 'N',
-        0x2119 => 'P',
-        0x211A => 'Q',
-        0x211B..=0x211D => 'R',
-        0x2124 | 0x2128 => 'Z',
-        0x2126 => 'Ω',
-        0x212A => 'K',
-        0x212B => 'Å',
-        0x212C => 'B',
-        0x212D => 'C',
-        0x212F => 'e',
-        0x2130 => 'E',
-        0x2131 => 'F',
-        0x2133 => 'M',
-        0x2134 => 'o',
-        0x2135 => 'א',
-        0x2136 => 'ב',
-        0x2137 => 'ג',
-        0x2138 => 'ד',
-        0x2139 | 0x2148 => 'i',
-        0x213C => 'π',
-        0x213D => 'γ',
-        0x213E => 'Γ',
-        0x213F => 'Π',
-        0x2145 => 'D',
-        0x2146 => 'd',
-        0x2147 => 'e',
-        0x2149 => 'j',
-        _ => c,
-    }
-}
-
-/// Fold math glyphs to plain letters and drop invisible operators.
-///
-/// Math glyphs use the Mathematical Alphanumeric Symbols block (italic z, bold sigma, ...) and
-/// NFKC folds them back to `z`, `σ`. Invisible operators -- function application, invisible
-/// times/separator/plus -- carry no LaTeX and are dropped.
-///
-/// Upstream calls `String.prototype.normalize('NFKC')`. There is no NFKC in this crate's
-/// dependency set, so this is a hand-rolled subset: the math alphabets, Letterlike Symbols, and
-/// the no-break space. Everything else NFKC would touch -- ligatures, fullwidth forms,
-/// super/subscript digits, circled forms, canonical composition of combining marks -- passes
-/// through unchanged. Lifting the restriction means adding `unicode-normalization` and calling
-/// it here instead.
+/// Normalize glyphs with upstream's NFKC form and remove invisible math operators.
 pub(crate) fn normalize_math_glyphs(s: &str) -> String {
-    s.chars()
-        .map(|c| match c as u32 {
-            0x00A0 => ' ',
-            0x2100..=0x214F => letterlike_fold(c),
-            0x1D400..=0x1D7FF => math_alnum_fold(c),
-            _ => c,
-        })
+    if s.is_ascii() {
+        return s.to_owned();
+    }
+    s.nfkc()
         .filter(|c| !matches!(*c, '\u{2061}'..='\u{2064}'))
         .collect()
 }
-
-// --- mjx-* -> MathML --------------------------------------------------------
 
 /// First *direct* element child named `tag` (upstream's `directChild`).
 fn direct_child<'a>(node: &NodeRef<'a>, tag: &str) -> Option<NodeRef<'a>> {
@@ -3773,7 +3656,7 @@ mod tests {
     }
 
     #[test]
-    fn nfkc_subset_folds_the_math_alphabets() {
+    fn nfkc_folds_the_math_alphabets() {
         assert_eq!(normalize_math_glyphs("\u{1D400}"), "A"); // bold capital A
         assert_eq!(normalize_math_glyphs("\u{1D7F3}"), "7"); // sans-serif bold digit 7
         assert_eq!(normalize_math_glyphs("\u{210E}"), "h"); // Planck constant, italic h's slot
@@ -3782,6 +3665,13 @@ mod tests {
 
         // Unassigned hole in the italic alphabet: NFKC leaves it, so we must too.
         assert_eq!(normalize_math_glyphs("\u{1D455}"), "\u{1D455}");
+    }
+
+    #[test]
+    fn nfkc_folds_compatibility_characters_and_composes_combining_marks() {
+        assert_eq!(normalize_math_glyphs("𝜖"), "ε");
+        assert_eq!(normalize_math_glyphs("ｘ²"), "x2");
+        assert_eq!(normalize_math_glyphs("e\u{301}"), "é");
     }
 
     #[test]
