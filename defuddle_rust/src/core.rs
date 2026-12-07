@@ -104,10 +104,8 @@ impl Default for Options {
     }
 }
 
-/// Where this crate departs from upstream on request (README, "Departures from upstream"). The default is
-/// upstream's behaviour, which is what [`parse`] and the parity fixtures run. Every field is a keyword of the
-/// Python functions in `lib.rs`, with the same default, and a key of `SWITCHES` in `parsers/defuddle_rust.py`;
-/// `test_the_extensions_switches_are_switches` holds the two to each other.
+/// Opt-in extraction rules that differ from upstream. [`parse`] and the parity fixtures use upstream's
+/// behaviour by default. Pass these options to [`parse_with`] or [`parse_reported_with`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Divergences {
     /// Rung 3 refuses a hidden subtree that is page furniture -- a dialog, a consent banner, a
