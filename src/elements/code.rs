@@ -33,68 +33,23 @@
 //! replaced writes into the same orphaned subtree, and it counts both.
 
 use crate::dom::{parent_element, select_all as select, select_first};
-use crate::text::JS_WHITESPACE_CLASS;
-use crate::text::{escape_attr, escape_text, is_js_whitespace, js_trim};
+use crate::text::{escape_attr, escape_text, js_trim, utf16_len};
 use dom_query::{Matcher, NodeRef};
 use regex::Regex;
-use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use crate::dom::{class_name, closest_match, compile, contains, count_words, tag_name};
+use crate::dom::{closest_match, compile, contains, count_words, tag_name};
+
+use super::code_text::{
+    append_line_break, language_from_classes, language_from_label, normalize_code,
+};
+
+pub use super::code_text::CODE_LANGUAGES;
 
 /// Compile a selector literal from this file. A failure is a bug here, not bad input.
 fn matcher(selector: &str) -> Matcher {
     compile(selector).expect("selector literal in code.rs must compile")
 }
-
-/// `HIGHLIGHTER_PATTERNS` (lines 4-16), in upstream's order -- the first hit wins.
-///
-/// `(\w+)` is `[A-Za-z0-9_]+` here: JavaScript's `\w` is ASCII-only, while Rust's would also
-/// match `language-日本`. Every pattern is applied to an already-lowercased class token, so the
-/// last one's `i` flag is inert; it is kept so the table reads as the original.
-static HIGHLIGHTER_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    vec![
-        Regex::new(r"^language-([A-Za-z0-9_]+)$").unwrap(),
-        Regex::new(r"^lang-([A-Za-z0-9_]+)$").unwrap(),
-        Regex::new(r"^([A-Za-z0-9_]+)-code$").unwrap(),
-        Regex::new(r"^code-([A-Za-z0-9_]+)$").unwrap(),
-        Regex::new(r"^syntax-([A-Za-z0-9_]+)$").unwrap(),
-        Regex::new(r"^code-snippet__([A-Za-z0-9_]+)$").unwrap(),
-        Regex::new(r"^highlight-([A-Za-z0-9_]+)$").unwrap(),
-        Regex::new(r"^([A-Za-z0-9_]+)-snippet$").unwrap(),
-        // fallback
-        Regex::new(&format!(
-            r"(?i)(?:^|[{ws}])(?:language|lang|brush|syntax)-([A-Za-z0-9_]+)(?:[{ws}]|$)",
-            ws = JS_WHITESPACE_CLASS
-        ))
-        .unwrap(),
-    ]
-});
-
-/// `CODE_LANGUAGES` (lines 19-121): the languages a class name or header label may name.
-///
-/// Membership is case-sensitive, as upstream's `Set`; every caller lowercases first. Aliases are
-/// listed alongside their language (`cpp`/`c++`, `haskell`/`hs`) exactly as upstream does.
-#[rustfmt::skip] // packed so this table and upstream's can be compared by eye
-pub static CODE_LANGUAGES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    [
-        "abap", "actionscript", "ada", "adoc", "agda", "antlr4", "applescript", "arduino",
-        "armasm", "asciidoc", "aspnet", "atom", "bash", "batch", "c", "clojure", "cmake",
-        "cobol", "coffeescript", "cpp", "c++", "crystal", "csharp", "cs", "dart", "django",
-        "dockerfile", "dotnet", "elixir", "elm", "erlang", "fortran", "fsharp", "gdscript",
-        "gitignore", "glsl", "golang", "gradle", "graphql", "groovy", "haskell", "hs", "haxe",
-        "hlsl", "html", "idris", "java", "javascript", "js", "jsx", "jsdoc", "json", "jsonp",
-        "julia", "kotlin", "latex", "lean", "lean4", "lisp", "elisp", "livescript", "lua",
-        "makefile", "markdown", "md", "markup", "masm", "mathml", "matlab", "mongodb", "mysql",
-        "nasm", "nginx", "nim", "nix", "objc", "ocaml", "pascal", "perl", "php", "postgresql",
-        "powershell", "prolog", "puppet", "python", "regex", "rss", "ruby", "rb", "rust",
-        "scala", "scheme", "shell", "sh", "solidity", "sparql", "sql", "ssml", "svg", "swift",
-        "tcl", "terraform", "tex", "toml", "typescript", "ts", "tsx", "unrealscript", "verilog",
-        "vhdl", "webassembly", "wasm", "xml", "yaml", "yml", "zig",
-    ]
-    .into_iter()
-    .collect()
-});
 
 /// The rule's `selector` list (lines 127-145), joined with `', '` as upstream does.
 const CODE_BLOCK_SELECTOR: &str = concat!(
@@ -163,8 +118,6 @@ static VERSO_MARKED: LazyLock<Matcher> =
 
 /// `/^\d+$/` with JavaScript's ASCII `\d`; Rust's would also match `٣` (Arabic-Indic three).
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+$").unwrap());
-/// `/\n{3,}/g`.
-static BLANK_LINE_RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
 
 /// One `{selector, element, transform}` record from upstream's `codeBlockRules`.
 pub struct CodeBlockRule {
@@ -254,129 +207,10 @@ fn transform_code_block(el: &NodeRef<'_>) -> String {
         }
     }
 
-    // (213-235) The element, then its ancestors, until a language turns up. Upstream's comment
-    // here says ancestors are *not* searched; the code plainly walks them, and the comment is
-    // about the `querySelector` below -- which looks inside `el` only, so a sibling code block
-    // already rewritten cannot lend its language to this one.
-    let mut language = String::new();
-    let mut current = Some(*el);
-    while let Some(cur) = current {
-        if !language.is_empty() {
-            break;
-        }
-        language = code_language(&cur);
-
-        if language.is_empty() && cur.id == el.id {
-            // Prefer a <code> that already advertises a language; in table-based layouts
-            // (Hugo/Chroma) the first <code> is the line-number column and has none.
-            let code_el = select_first(&cur, &CODE_WITH_LANG).or_else(|| select_first(&cur, &CODE));
-            if let Some(code_el) = code_el {
-                language = code_language(&code_el);
-            }
-        }
-
-        current = parent_element(&cur);
-    }
-
-    // (237-250) CodeMirror blocks (ChatGPT's runnable snippets) name the language only in the
-    // header text. Divs *inside* .cm-content are not skipped -- only those containing it are --
-    // so a line of code reading exactly `python` would be taken as the label. Ported as-is.
     let cm_content = select_first(el, &CM_CONTENT);
-    if let Some(cm) = cm_content {
-        if language.is_empty() {
-            for div in select(el, &DIV) {
-                if contains(&div, &cm) {
-                    continue;
-                }
-                let raw = div.text();
-                let text = js_trim(&raw).to_lowercase();
-                if !text.is_empty() && CODE_LANGUAGES.contains(text.as_str()) {
-                    language = text;
-                    break;
-                }
-            }
-        }
-    }
-
-    // (395-426) Content extraction: WordPress first, then CodeMirror, then structured text.
-    let mut code_content = String::new();
-    if el.is_match(&WP_BLOCK) {
-        code_content = extract_wordpress_content(el);
-    }
-
-    if code_content.is_empty() {
-        if let Some(cm) = cm_content {
-            // Only .cm-content, or the header and the copy/run buttons would be mixed into the
-            // listing.
-            code_content = extract_structured_text(&cm);
-        } else {
-            let mut extract_target = *el;
-            let tag = tag_name(el);
-            if tag != "pre" && tag != "code" {
-                // A wrapper's own HTML-template indentation would otherwise leak into the code,
-                // and in table-based layouts the first <pre> is the line-number column.
-                let pres = select(el, &PRE);
-                let code_pre = pres
-                    .iter()
-                    .find(|p| select_first(p, &CODE_PRE_MARKER).is_some())
-                    .or_else(|| {
-                        pres.iter().find(|p| {
-                            select_first(p, &SPAN_WITH_CLASS).is_some() && !p.has_class("lineno")
-                        })
-                    });
-                if let Some(code_pre) = code_pre {
-                    extract_target = *code_pre;
-                }
-            }
-            code_content = extract_structured_text(&extract_target);
-        }
-    }
-
-    // (428-463) Clean-up. The Verso branch keeps trailing newlines so the section gaps survive
-    // the later merge of adjacent blocks; every other block is trimmed hard.
-    let is_verso_lean_block = el.is_match(&VERSO_LEAN_BLOCK);
-    let code_content = if is_verso_lean_block {
-        // `/^[ \t]+|[ \t]+$/g` has no `m` flag, so despite the `g` it only trims the two ends of
-        // the whole string -- and it runs *before* tabs become spaces.
-        let trimmed = code_content.trim_matches(|c| c == ' ' || c == '\t');
-        let expanded = trimmed.replace('\t', "    ").replace('\u{a0}', " ");
-        expanded.trim_start_matches('\n').to_string()
-    } else {
-        let expanded = code_content.replace('\t', "    ").replace('\u{a0}', " ");
-
-        // Dedent before trimming, while the first line's indentation is still there.
-        let lines: Vec<&str> = expanded.split('\n').collect();
-        let mut min_indent = usize::MAX;
-        for line in &lines {
-            // `line.search(/\S/)`: the first character JavaScript would not call whitespace.
-            if let Some(index) = line.chars().position(|c| !is_js_whitespace(c)) {
-                min_indent = min_indent.min(index);
-            }
-        }
-        if min_indent == usize::MAX {
-            min_indent = 0;
-        }
-        // JS slices by UTF-16 code unit. Every character before `min_indent` on a line that has
-        // content is whitespace, and all JS whitespace is BMP, so slicing by character agrees.
-        let dedented = if min_indent > 0 {
-            lines
-                .iter()
-                .map(|line| slice_from(line, min_indent))
-                .collect::<Vec<&str>>()
-                .join("\n")
-        } else {
-            expanded.clone()
-        };
-
-        let trimmed = js_trim(&dedented);
-        let collapsed = BLANK_LINE_RUN.replace_all(trimmed, "\n\n");
-        // The last two substitutions cannot fire -- `\s` already took every leading and trailing
-        // newline -- but they are upstream's, and cheap.
-        collapsed
-            .trim_start_matches('\n')
-            .trim_end_matches('\n')
-            .to_string()
-    };
+    let language = read_language(el, cm_content);
+    let content = read_code(el, cm_content);
+    let code_content = normalize_code(&content, el.is_match(&VERSO_LEAN_BLOCK));
 
     // (465-494) Filename labels and copy bars that sit *beside* the block, up to three levels up,
     // removed before the replacement so they cannot leak in when wrappers are later flattened.
@@ -427,135 +261,105 @@ fn transform_code_block(el: &NodeRef<'_>) -> String {
     } else {
         out.push_str("<pre>");
     }
-    if language.is_empty() {
-        out.push_str("<code>");
-    } else {
+    if let Some(language) = language {
         let lang = escape_attr(&language);
         out.push_str(&format!(
             r#"<code data-lang="{lang}" class="language-{lang}">"#
         ));
+    } else {
+        out.push_str("<code>");
     }
     out.push_str(&escape_text(&code_content));
     out.push_str("</code></pre>");
     out
 }
 
-/// `getCodeLanguage` (lines 175-211): the block's language, lowercased, or an empty string.
-///
-/// A `data-lang`/`data-language`/`language` attribute wins outright and is *not* checked against
-/// [`CODE_LANGUAGES`] -- whatever the site wrote is taken at its word. Class names are only
-/// believed when they name a known language.
-fn code_language(element: &NodeRef<'_>) -> String {
-    // JS `a || b || c` treats an *empty* attribute as absent and falls through to the next one,
-    // so the emptiness test belongs inside the search, not after it.
-    let data_lang = ["data-lang", "data-language", "language"]
-        .iter()
-        .find_map(|name| {
-            element
-                .attr(name)
-                .map(|v| v.to_string())
-                .filter(|v| !v.is_empty())
-        });
-    if let Some(data_lang) = data_lang {
-        return data_lang.to_lowercase();
-    }
-
-    // `classList` is the ordered-set parse of the attribute: split on ASCII whitespace, which is
-    // narrower than `split_whitespace` and lets a token keep an embedded U+00A0.
-    let class_attr = class_name(element);
-    let class_names: Vec<&str> = class_attr.split_ascii_whitespace().collect();
-
-    // SyntaxHighlighter writes `class="syntaxhighlighter bash nogutter"`.
-    if class_names.contains(&"syntaxhighlighter") {
-        let lang_class = class_names
-            .iter()
-            .find(|c| **c != "syntaxhighlighter" && **c != "nogutter");
-        if let Some(lang_class) = lang_class {
-            let lowered = lang_class.to_lowercase();
-            if CODE_LANGUAGES.contains(lowered.as_str()) {
-                return lowered;
-            }
-        }
-    }
-
-    // Class names outside, patterns inside: the first *class* with any match wins, not the first
-    // pattern with any class.
-    for class in &class_names {
-        let lowered = class.to_lowercase();
-        for pattern in HIGHLIGHTER_PATTERNS.iter() {
-            // Upstream's `match[1]` truthiness check is dead -- group 1 is `+`-quantified and
-            // never empty when the pattern matches.
-            if let Some(captures) = pattern.captures(&lowered) {
-                let lang = captures[1].to_lowercase();
-                if CODE_LANGUAGES.contains(lang.as_str()) {
-                    return lang;
-                }
-            }
-        }
-    }
-
-    // Bare `class="rust"`.
-    for class in &class_names {
-        let lowered = class.to_lowercase();
-        if CODE_LANGUAGES.contains(lowered.as_str()) {
-            return lowered;
-        }
-    }
-
-    String::new()
+/// Read language hints from the block, its code child, ancestors, then a CodeMirror label.
+fn read_language(el: &NodeRef<'_>, cm_content: Option<NodeRef<'_>>) -> Option<String> {
+    code_language(el)
+        .or_else(|| {
+            // In Chroma tables, a code element without a language may be the line-number column.
+            let code = select_first(el, &CODE_WITH_LANG).or_else(|| select_first(el, &CODE))?;
+            code_language(&code)
+        })
+        .or_else(|| {
+            std::iter::successors(parent_element(el), parent_element)
+                .find_map(|ancestor| code_language(&ancestor))
+        })
+        .or_else(|| {
+            let cm = cm_content?;
+            // Skip wrappers around the listing. The search can still see divs within the listing.
+            select(el, &DIV)
+                .into_iter()
+                .filter(|div| !contains(div, &cm))
+                .find_map(|div| language_from_label(&div.text()))
+        })
 }
 
-/// `extractWordPressContent` (lines 252-287): the two SyntaxHighlighter layouts, or `""`.
+fn code_language(element: &NodeRef<'_>) -> Option<String> {
+    ["data-lang", "data-language", "language"]
+        .into_iter()
+        .find_map(|name| element.attr(name).filter(|value| !value.is_empty()))
+        .map(|language| language.to_lowercase())
+        .or_else(|| language_from_classes(&element.attr("class")?))
+}
+
+/// Read the listing from WordPress, CodeMirror or ordinary highlighted markup.
+fn read_code(el: &NodeRef<'_>, cm_content: Option<NodeRef<'_>>) -> String {
+    if el.is_match(&WP_BLOCK) {
+        let wordpress = extract_wordpress_content(el);
+        if !wordpress.is_empty() {
+            return wordpress;
+        }
+    }
+    if let Some(cm) = cm_content {
+        return extract_structured_text(&cm);
+    }
+    if matches!(tag_name(el).as_str(), "pre" | "code") {
+        return extract_structured_text(el);
+    }
+
+    // Select the code column before a line-number pre, while excluding wrapper indentation.
+    let pres = select(el, &PRE);
+    let code_pre = pres
+        .iter()
+        .find(|pre| select_first(pre, &CODE_PRE_MARKER).is_some())
+        .or_else(|| {
+            pres.iter().find(|pre| {
+                !pre.has_class("lineno") && select_first(pre, &SPAN_WITH_CLASS).is_some()
+            })
+        });
+    extract_structured_text(code_pre.unwrap_or(el))
+}
+
+/// SyntaxHighlighter's table and non-table WordPress layouts differ in how they mark spaces.
 fn extract_wordpress_content(element: &NodeRef<'_>) -> String {
-    // Table format: one child element per line, each a run of <code> spans.
-    if let Some(code_container) = select_first(element, &WP_TABLE_CONTAINER) {
-        let lines: Vec<String> = code_container
-            .element_children()
-            .iter()
-            .map(|line| {
-                let code_parts: String = select(line, &CODE)
-                    .iter()
-                    .map(|code| {
-                        let text = code.text().to_string();
-                        if code.has_class("spaces") {
-                            // `' '.repeat(text.length)` counts UTF-16 code units.
-                            " ".repeat(text.chars().map(char::len_utf16).sum())
-                        } else {
-                            text
-                        }
-                    })
-                    .collect();
-                if code_parts.is_empty() {
-                    line.text().to_string()
-                } else {
-                    code_parts
-                }
-            })
-            .collect();
-        return lines.join("\n");
-    }
-
-    // Non-table format.
-    let code_lines = select(element, &WP_CODE_LINE);
-    if !code_lines.is_empty() {
-        let lines: Vec<String> = code_lines
-            .iter()
-            .map(|line| {
-                let code_parts: String = select(line, &CODE)
-                    .iter()
-                    .map(|code| code.text().to_string())
-                    .collect();
-                if code_parts.is_empty() {
-                    line.text().to_string()
-                } else {
-                    code_parts
-                }
-            })
-            .collect();
-        return lines.join("\n");
-    }
-
-    String::new()
+    let table = select_first(element, &WP_TABLE_CONTAINER);
+    let lines = table
+        .map(|container| container.element_children())
+        .unwrap_or_else(|| select(element, &WP_CODE_LINE));
+    lines
+        .iter()
+        .map(|line| {
+            let code: String = select(line, &CODE)
+                .into_iter()
+                .map(|span| {
+                    let text = span.text();
+                    if table.is_some() && span.has_class("spaces") {
+                        " ".repeat(utf16_len(&text))
+                    } else {
+                        text.to_string()
+                    }
+                })
+                .collect();
+            if code.is_empty() {
+                line.text().to_string()
+            } else {
+                code
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `extractStructuredText` (lines 289-393): the node's text with line structure preserved.
@@ -625,7 +429,7 @@ fn extract_structured_text(node: &NodeRef<'_>) -> String {
             if children.len() == 2 {
                 let gutter = children[0].text();
                 if DIGITS.is_match(js_trim(&gutter)) {
-                    return with_trailing_newline(&extract_structured_text(&children[1]));
+                    return append_line_break(&extract_structured_text(&children[1]));
                 }
             }
         }
@@ -634,7 +438,7 @@ fn extract_structured_text(node: &NodeRef<'_>) -> String {
         if node.is_match(&LINE_LIKE) {
             // 1. A dedicated code container.
             if let Some(code_container) = select_first(node, &LINE_CODE_CONTAINER) {
-                return with_trailing_newline(&code_container.text());
+                return append_line_break(&code_container.text());
             }
 
             // 2. The line number is a separate element. `contains` is true for the element
@@ -647,11 +451,11 @@ fn extract_structured_text(node: &NodeRef<'_>) -> String {
                     .filter(|child| !contains(&line_number, child))
                     .map(extract_structured_text)
                     .collect();
-                return with_trailing_newline(&without_line_num);
+                return append_line_break(&without_line_num);
             }
 
             // 3. The whole line.
-            return with_trailing_newline(&node.text());
+            return append_line_break(&node.text());
         }
 
         // `childNodes`, not `children`: the text is in the text nodes.
@@ -661,22 +465,6 @@ fn extract_structured_text(node: &NodeRef<'_>) -> String {
     }
 
     text
-}
-
-/// `text.replace(/\n$/, '') + '\n'`: exactly one trailing newline, at most one removed.
-fn with_trailing_newline(text: &str) -> String {
-    format!("{}\n", text.strip_suffix('\n').unwrap_or(text))
-}
-
-/// True for the characters JavaScript's `String.prototype.trim` and `\s` treat as whitespace.
-///
-/// WhiteSpace + LineTerminator from the spec. Differs from `char::is_whitespace` at exactly two
-/// characters: U+0085 (NEL) is whitespace to Rust and not to JavaScript, and U+FEFF is the
-/// reverse.
-#[rustfmt::skip] // rustfmt splits the inclusive range across lines, which reads as two arms
-/// `line.slice(n)`, counting characters.
-fn slice_from(line: &str, n: usize) -> &str {
-    line.char_indices().nth(n).map_or("", |(i, _)| &line[i..])
 }
 
 #[cfg(test)]

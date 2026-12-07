@@ -16,6 +16,7 @@
 
 pub mod callouts;
 pub mod code;
+mod code_text;
 pub mod footnotes;
 pub mod images;
 pub mod math;
