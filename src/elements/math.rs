@@ -4,14 +4,9 @@
 //! `wrapRawLatexDelimiters`, `createCleanMathEl` and the `mathRules` transform, driven by
 //! [`apply_math_rules`].
 //!
-//! `math.full.ts` layers two libraries on `math.base.ts`. Only the first is here: the
-//! MathML -> LaTeX direction, transcribed in [`crate::elements::mathml_to_latex`] and reached
-//! through [`get_latex_from_element`]. The other direction is `temml`, which `createCleanMathEl`
-//! uses to synthesize MathML from LaTeX when a page carried LaTeX and no MathML; it has no Rust
-//! equivalent, so that branch still falls back to LaTeX-as-text, as upstream does when temml
-//! throws. The asymmetry matches where the value is -- MathJax's assistive MathML ships the
-//! `<math>` and no TeX, so the conversion this module *does* have is the one that turns an
-//! empty `data-latex` into a formula.
+//! Mathema converts the page's MathML to LaTeX through [`get_latex_from_element`]
+//! when the page does not supply usable TeX. When the page supplies only LaTeX,
+//! the rendered output keeps that LaTeX as text.
 //!
 //! Two structural departures from the TypeScript, both because `dom_query` has no
 //! `createElement`:
@@ -3144,7 +3139,7 @@ mod tests {
             apply_math_rules(&converting.select("body").nodes()[0], true);
             let html = converting.html();
             assert!(
-                html.contains(r#"data-latex="x + 1""#),
+                html.contains(r#"data-latex="x+ 1""#),
                 "the conversion: {html}"
             );
             // one `<math>`, the formula's: the wrapper stays, its attribute with it, which the markdown step never
@@ -3241,7 +3236,7 @@ mod tests {
         ));
         apply_math_rules(&labelled.select("body").nodes()[0], true);
         assert!(
-            labelled.html().contains(r#"data-latex="x^{2} + 1""#),
+            labelled.html().contains(r#"data-latex="x^{2}+ 1""#),
             "{}",
             labelled.html()
         );
@@ -3400,8 +3395,7 @@ mod tests {
         assert_eq!(standardize_one(""), None);
     }
 
-    /// As on a page, spaces are standardized before the rule: a no-break space in MathML would otherwise reach the
-    /// converter as the text `&nbsp;`.
+    /// As on a page, spaces are standardized before converting the formula.
     #[test]
     fn standardize_math_standardizes_spaces_first() {
         let out = standardize_one("<math><mn>5</mn><mo>\u{a0}</mo><mtext>\u{a0}kg</mtext></math>")

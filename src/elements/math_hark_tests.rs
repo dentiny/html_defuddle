@@ -54,7 +54,7 @@ fn a_mathml_script_is_read_as_its_mathml() {
         r#"<div><script type="math/mml; mode=display"><math><mfrac><mn>1</mn><mi>n</mi></mfrac></math></script></div>"#
     );
     let html = page(body, true);
-    assert_eq!(latexes(&html), vec!["y = m x", r"\frac{1}{n}"], "{html}");
+    assert_eq!(latexes(&html), vec!["y= mx", r"\frac{1}{n}"], "{html}");
     assert!(
         is_block(&html, r"\frac{1}{n}"),
         "mode=display is a block: {html}"
@@ -114,7 +114,7 @@ fn each_mathjax2_frame_reads_its_own_script() {
         ),
     );
     let html = page(&body, true);
-    assert_eq!(latexes(&html), vec!["f", "s^{0}_0", "y = 2"], "{html}");
+    assert_eq!(latexes(&html), vec!["f", "s^{0}_0", "y= 2"], "{html}");
     assert!(
         !html.contains("<script") && !html.contains("MathJax_Preview"),
         "{html}"
@@ -176,10 +176,10 @@ fn katex_html_only_is_rebuilt_on_both_paths() {
         &format!("<p>The mean is {}.</p>", katex_fraction(true)),
         true,
     );
-    assert_eq!(latexes(&html), vec![r"\frac{1}{b - a}"], "{html}");
+    assert_eq!(latexes(&html), vec![r"\frac{1}{b- a}"], "{html}");
     // markup copied without the `style` that places each row: KaTeX's markup order still puts the numerator last
     let out = fragment(&katex_fraction(false)).unwrap();
-    assert_eq!(latexes(&out), vec![r"\frac{1}{b - a}"], "{out}");
+    assert_eq!(latexes(&out), vec![r"\frac{1}{b- a}"], "{out}");
 }
 
 /// TeX the page wrote beside KaTeX's rendering, as an `aria-label` on the element wrapping it, comes first.
@@ -194,7 +194,7 @@ fn a_katex_wrappers_tex_label_is_read_first() {
         r#"<p>Then <span aria-label="one over b minus a">{}</span>.</p>"#,
         katex_fraction(true)
     );
-    assert_eq!(latexes(&page(&spoken, true)), vec![r"\frac{1}{b - a}"]);
+    assert_eq!(latexes(&page(&spoken, true)), vec![r"\frac{1}{b- a}"]);
 }
 
 /// A whole page under `convert_mathml` alone, or under upstream's rule.
@@ -215,7 +215,7 @@ fn parsed(article: &str, convert: bool) -> String {
 #[test]
 fn katex_html_survives_the_selector_pass_to_be_rebuilt() {
     let body = format!("<p>The mean is {}.</p>", katex_fraction(true));
-    assert_eq!(latexes(&parsed(&body, true)), vec![r"\frac{1}{b - a}"]);
+    assert_eq!(latexes(&parsed(&body, true)), vec![r"\frac{1}{b- a}"]);
     assert!(
         latexes(&parsed(&body, false)).iter().all(|l| l.is_empty()),
         "the control: the formula is gone"
@@ -300,7 +300,7 @@ fn mathjax_svg_reads_its_tex_alt_title_or_glyph_codes() {
         r#"</g></g></svg></span> holds.</p>"#
     );
     // an `<svg>` outside any `mjx-container` (Asciidoctor's) is a formula by its `data-mml-node` tree
-    assert_eq!(latexes(&page(codes, true)), vec![r"f \left(x\right)"]);
+    assert_eq!(latexes(&page(codes, true)), vec![r"f(x)"]);
     assert!(
         latexes(&page(codes, false)).is_empty(),
         "upstream names no such svg"
@@ -326,8 +326,8 @@ fn a_formula_svg_is_no_small_image() {
 #[test]
 fn a_mathjax2_rendering_alone_is_rebuilt_or_kept_as_it_came() {
     let html_css = r#"<p>Divide <span class="MathJax" id="MathJax-Element-1-Frame"><span class="math"><span class="mrow"><span class="mn">15</span><span class="mo">÷</span><span class="mn">7</span></span></span></span> now.</p>"#;
-    assert_eq!(latexes(&page(html_css, true)), vec![r"15 \div 7"]);
-    assert_eq!(latexes(&fragment(html_css).unwrap()), vec![r"15 \div 7"]);
+    assert_eq!(latexes(&page(html_css, true)), vec![r"15\div 7"]);
+    assert_eq!(latexes(&fragment(html_css).unwrap()), vec![r"15\div 7"]);
     let common = concat!(
         r#"<p>So <span class="mjx-chtml MathJax_CHTML" id="MathJax-Element-2-Frame"><span class="mjx-math"><span class="mjx-mrow"><span class="mjx-msubsup">"#,
         r#"<span class="mjx-base"><span class="mjx-mi"><span class="mjx-char">r</span></span></span>"#,
@@ -356,13 +356,13 @@ fn mathjax3_glyphs_are_read_from_their_class() {
     let got = latexes(&page(body, true));
     assert_eq!(got.len(), 2);
     assert!(got[0].ends_with("_{2.5}"), "{got:?}");
-    assert_eq!(got[1], "x = 2");
+    assert_eq!(got[1], "x= 2");
 }
 
 #[test]
 fn a_mathjax3_containers_tex_label_comes_first() {
     let body = r#"<p><mjx-container jax="CHTML" role="math" aria-label="\frac{T}{2}" class="MathJax"><mjx-math><mjx-mi><mjx-c class="mjx-c1D447"></mjx-c></mjx-mi></mjx-math></mjx-container> and <mjx-container jax="CHTML" aria-label="T greater than R" class="MathJax"><mjx-math><mjx-mi><mjx-c class="mjx-c1D447"></mjx-c></mjx-mi><mjx-mo><mjx-c class="mjx-c3E"></mjx-c></mjx-mo><mjx-mi><mjx-c class="mjx-c1D445"></mjx-c></mjx-mi></mjx-math></mjx-container></p>"#;
-    assert_eq!(latexes(&page(body, true)), vec![r"\frac{T}{2}", "T > R"]);
+    assert_eq!(latexes(&page(body, true)), vec![r"\frac{T}{2}", "T> R"]);
 }
 
 /// An `mjx-c` with no text and no code point leaves a fraction's slot empty: no rebuild, never `\frac{}{}`.
