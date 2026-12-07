@@ -1,0 +1,39 @@
+[package]
+name = "defuddle_rust"
+version = "0.1.0"
+edition = "2021"
+description = "A Rust port of defuddle's content extraction, exposed to Python via PyO3."
+license = "MIT"
+publish = false
+
+[lib]
+name = "defuddle_rust"
+# cdylib for the Python extension module; rlib so `cargo test` and benches can link the crate
+# as an ordinary Rust library.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# pyo3/extension-module must be off for `cargo test`: it leaves the Python symbols unresolved,
+# which is correct for a module the interpreter loads and wrong for a test binary that must link.
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+dom_query = "0.28.0"
+memchr = "2.8.3"
+mimalloc = { version = "0.1.52", default-features = false, features = ["local_dynamic_tls"] }
+pyo3 = { version = "0.29.2", features = ["abi3-py310"] }
+regex = "1.13.1"
+serde_json = "1.0.151"
+
+[dev-dependencies]
+
+# html5ever 0.39.0 plus servo/html5ever#764, 0.40.0's fix for a panic on a meta charset cut short at `charset`,
+# because dom_query 0.28.0 requires ^0.39. Delete this table and vendor/ once dom_query moves to html5ever 0.40 and
+# Cargo.lock resolves 0.40.1 or later without it, not 0.40.0; vendor/README.md has the rest.
+[patch.crates-io]
+html5ever = { path = "vendor/html5ever" }
+
+[profile.release]
+lto = true
+codegen-units = 1
