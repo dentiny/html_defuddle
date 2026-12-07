@@ -25,7 +25,8 @@ use dom_query::NodeRef;
 use regex::Regex;
 use std::sync::LazyLock;
 
-use crate::dom::{class_name, tag_name};
+use crate::dom::{class_name, parent_element, tag_name};
+use crate::text::escape_text;
 
 /// Nesting the walks below follow before they give up on a formula: real formulas nest an order of magnitude less,
 /// and crawl markup that nests deeper must not reach the stack's end.
@@ -95,81 +96,95 @@ impl Mml {
 
     /// Whether every slot a structure needs holds a glyph: a fraction's two, a root's two, a square root's radicand,
     /// a script's script (its base may be empty, as `{}_{2.5}` is), limits and their base.
-    pub(crate) fn complete(&self) -> bool {
+    fn complete(&self) -> bool {
         let Mml::Node { name, kids, .. } = self else {
             return true;
         };
-        let filled = |i: usize| kids.get(i).is_some_and(Mml::has_text);
-        let slots = match *name {
-            "mfrac" | "mroot" | "munder" | "mover" => filled(0) && filled(1),
-            "msqrt" => kids.iter().any(Mml::has_text),
-            "msub" | "msup" => filled(1),
-            "msubsup" => filled(1) && filled(2),
-            "munderover" => filled(0) && filled(1) && filled(2),
-            _ => true,
-        };
-        slots && kids.iter().all(Mml::complete)
+        slots_filled(
+            name,
+            |i| kids.get(i).is_some_and(Mml::has_text),
+            || kids.iter().any(Mml::has_text),
+        ) && kids.iter().all(Mml::complete)
     }
 
     fn write(&self, out: &mut String) {
+        let name = match self {
+            Mml::Token { name, .. } | Mml::Node { name, .. } => name,
+        };
+        out.push('<');
+        out.push_str(name);
         match self {
-            Mml::Token {
-                name,
-                text,
-                variant,
-            } => {
-                out.push('<');
-                out.push_str(name);
+            Mml::Token { text, variant, .. } => {
                 if let Some(variant) = variant {
-                    out.push_str(" mathvariant=\"");
-                    out.push_str(variant);
-                    out.push('"');
+                    write_attr(out, "mathvariant", variant);
                 }
                 out.push('>');
-                out.push_str(&escape(text));
-                out.push_str("</");
-                out.push_str(name);
-                out.push('>');
+                out.push_str(&escape_text(text));
             }
-            Mml::Node { name, attrs, kids } => {
-                out.push('<');
-                out.push_str(name);
+            Mml::Node { attrs, kids, .. } => {
                 for (attr, value) in attrs {
-                    out.push(' ');
-                    out.push_str(attr);
-                    out.push_str("=\"");
-                    out.push_str(value);
-                    out.push('"');
+                    write_attr(out, attr, value);
                 }
                 out.push('>');
                 for kid in kids {
                     kid.write(out);
                 }
-                out.push_str("</");
-                out.push_str(name);
-                out.push('>');
             }
         }
+        out.push_str("</");
+        out.push_str(name);
+        out.push('>');
     }
 }
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+fn write_attr(out: &mut String, name: &str, value: &str) {
+    out.push(' ');
+    out.push_str(name);
+    out.push_str("=\"");
+    out.push_str(value);
+    out.push('"');
 }
+
+fn slots_filled(
+    name: &str,
+    filled: impl Fn(usize) -> bool,
+    has_text: impl FnOnce() -> bool,
+) -> bool {
+    match name {
+        "mfrac" | "mroot" | "munder" | "mover" => filled(0) && filled(1),
+        "msqrt" => has_text(),
+        "msub" | "msup" => filled(1),
+        "msubsup" => filled(1) && filled(2),
+        "munderover" => filled(0) && filled(1) && filled(2),
+        _ => true,
+    }
+}
+
+/// Attach the parts in MathML order. A missing pair leaves the base alone.
+fn attach(
+    base: Mml,
+    [lower, upper]: [Option<Mml>; 2],
+    [lower_tag, upper_tag, both_tag]: [&'static str; 3],
+) -> Mml {
+    match (lower, upper) {
+        (Some(lower), Some(upper)) => Mml::node(both_tag, vec![base, lower, upper]),
+        (Some(lower), None) => Mml::node(lower_tag, vec![base, lower]),
+        (None, Some(upper)) => Mml::node(upper_tag, vec![base, upper]),
+        (None, None) => base,
+    }
+}
+
+const SCRIPT_TAGS: [&str; 3] = ["msub", "msup", "msubsup"];
+const LIMIT_TAGS: [&str; 3] = ["munder", "mover", "munderover"];
 
 /// A rebuilt formula as a `<math>`, or `None` when it holds no glyph or a structure misses a slot.
 fn math_markup(kids: Vec<Mml>) -> Option<String> {
-    let root = Mml::node("mrow", kids);
-    if !root.has_text() || !root.complete() {
+    if !kids.iter().any(Mml::has_text) || !kids.iter().all(Mml::complete) {
         return None;
     }
     let mut out = String::from(r#"<math xmlns="http://www.w3.org/1998/Math/MathML">"#);
-    if let Mml::Node { kids, .. } = &root {
-        for kid in kids {
-            kid.write(&mut out);
-        }
+    for kid in &kids {
+        kid.write(&mut out);
     }
     out.push_str("</math>");
     Some(out)
@@ -185,15 +200,11 @@ pub(crate) fn mathml_complete(mathml: &str) -> bool {
     }
     let complete = root.descendants_it().filter(|d| d.is_element()).all(|el| {
         let kids = el.element_children();
-        let filled = |i: usize| kids.get(i).is_some_and(|k| !k.text().trim().is_empty());
-        match tag_name(&el).as_str() {
-            "mfrac" | "mroot" | "munder" | "mover" => filled(0) && filled(1),
-            "msqrt" => !el.text().trim().is_empty(),
-            "msub" | "msup" => filled(1),
-            "msubsup" => filled(1) && filled(2),
-            "munderover" => filled(0) && filled(1) && filled(2),
-            _ => true,
-        }
+        slots_filled(
+            &tag_name(&el),
+            |i| kids.get(i).is_some_and(|k| !k.text().trim().is_empty()),
+            || !el.text().trim().is_empty(),
+        )
     });
     complete
 }
@@ -688,13 +699,7 @@ fn katex_scripts(node: &NodeRef<'_>, base: Mml, ctx: KatexContext, depth: usize)
             _ => (None, None),
         }
     };
-    match take_formulas(rows, [sub, sup]) {
-        [Some(sub), Some(sup)] => Mml::node("msubsup", vec![base, sub, sup]),
-        [None, Some(sup)] => Mml::node("msup", vec![base, sup]),
-        [Some(sub), None] => Mml::node("msub", vec![base, sub]),
-        // nothing to attach: the base stays as it is
-        [None, None] => base,
-    }
+    attach(base, take_formulas(rows, [sub, sup]), SCRIPT_TAGS)
 }
 
 /// `mfrac`: the numerator is the highest row and the denominator the lowest, whatever order the markup writes them in
@@ -816,13 +821,7 @@ fn katex_limit_rows(glyph_rows: Vec<GlyphRow<'_>>) -> Option<Mml> {
         .filter(|&i| i != base_at && !above(i))
         .min_by_key(|&i| i.abs_diff(base_at));
     let [base_row, under, over] = take_formulas(glyph_rows, [Some(base_at), under, over]);
-    let base_row = base_row?;
-    Some(match (under, over) {
-        (Some(under), Some(over)) => Mml::node("munderover", vec![base_row, under, over]),
-        (Some(under), None) => Mml::node("munder", vec![base_row, under]),
-        (None, Some(over)) => Mml::node("mover", vec![base_row, over]),
-        (None, None) => base_row,
-    })
+    Some(attach(base_row?, [under, over], LIMIT_TAGS))
 }
 
 /// Any other stack (`\overset`, `\stackrel`, `\underbrace`): one row is the formula; several are limits around the
@@ -993,11 +992,7 @@ impl Flavor {
     /// negative), or an SVG `translate` (higher is more positive, the formula's `scale(1,-1)` having flipped y).
     fn rise(self, child: &NodeRef<'_>, parent: &NodeRef<'_>) -> Option<f64> {
         let mut total = None;
-        let mut node = Some(*child);
-        while let Some(current) = node {
-            if current.id == parent.id {
-                break;
-            }
+        for current in placement_wrappers(child, parent) {
             let step = match self {
                 Flavor::Svg => current.attr("transform").and_then(|t| svg_rise(&t)),
                 Flavor::HtmlCss => current
@@ -1013,7 +1008,6 @@ impl Flavor {
                     break;
                 }
             }
-            node = current.parent().filter(|p| p.is_element());
         }
         total
     }
@@ -1022,11 +1016,7 @@ impl Flavor {
         if self != Flavor::CommonHtml {
             return None;
         }
-        let mut node = Some(*child);
-        while let Some(current) = node {
-            if current.id == parent.id {
-                return None;
-            }
+        for current in placement_wrappers(child, parent) {
             for (class, role) in [
                 ("mjx-base", Role::Base),
                 ("mjx-op", Role::Base),
@@ -1042,10 +1032,18 @@ impl Flavor {
                     return Some(role);
                 }
             }
-            node = current.parent().filter(|p| p.is_element());
         }
         None
     }
+}
+
+/// Walk where a renderer can name or position a child, stopping before the formula node.
+fn placement_wrappers<'a>(
+    child: &NodeRef<'a>,
+    parent: &NodeRef<'_>,
+) -> impl Iterator<Item = NodeRef<'a>> {
+    let stop = parent.id;
+    std::iter::successors(Some(*child), parent_element).take_while(move |node| node.id != stop)
 }
 
 /// The y an SVG `transform` moves its element by: a `translate`'s second value, a `matrix`'s sixth.
@@ -1252,13 +1250,7 @@ fn scripts(flavor: Flavor, name: &'static str, parts: Vec<Part>) -> Option<Mml> 
             sub.get_or_insert(part.mml);
         }
     }
-    let base = base.mml;
-    Some(match (sub, sup) {
-        (Some(sub), Some(sup)) => Mml::node("msubsup", vec![base, sub, sup]),
-        (Some(sub), None) => Mml::node("msub", vec![base, sub]),
-        (None, Some(sup)) => Mml::node("msup", vec![base, sup]),
-        (None, None) => base,
-    })
+    Some(attach(base.mml, [sub, sup], SCRIPT_TAGS))
 }
 
 /// An operator and its limits: by role, else by height (the limit above the base over it, the one below under it),
@@ -1298,13 +1290,7 @@ fn limits(flavor: Flavor, name: &'static str, parts: Vec<Part>) -> Option<Mml> {
             under.get_or_insert(part.mml);
         }
     }
-    let base = base.mml;
-    Some(match (under, over) {
-        (Some(u), Some(o)) => Mml::node("munderover", vec![base, u, o]),
-        (Some(u), None) => Mml::node("munder", vec![base, u]),
-        (None, Some(o)) => Mml::node("mover", vec![base, o]),
-        (None, None) => base,
-    })
+    Some(attach(base.mml, [under, over], LIMIT_TAGS))
 }
 
 /// MathML for MathJax 3's SVG rendering of a formula, from its `g[data-mml-node]` tree and each glyph's `data-c`:

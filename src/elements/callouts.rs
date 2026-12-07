@@ -21,6 +21,7 @@
 //! `.callout-content`, say -- goes away with the element it was replacing.
 
 use crate::dom::{select_all as select, select_first};
+use crate::text::JS_WHITESPACE_CLASS;
 use crate::text::{escape_attr, js_trim};
 use dom_query::{Matcher, NodeRef};
 use regex::Regex;
@@ -66,15 +67,6 @@ const ADMONITION_TYPES: [&str; 14] = [
     "quote",
 ];
 
-/// ECMAScript's `\s`, spelled out.
-///
-/// Rust's `\s` is the Unicode `White_Space` property, which differs at both ends: it includes
-/// U+0085 (NEL), which JS does not, and excludes U+FEFF, which JS treats as whitespace.
-const JS_SPACE: &str = concat!(
-    r"[\t\n\x0B\x0C\r \u{a0}\u{1680}\u{2000}-\u{200a}",
-    r"\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}]"
-);
-
 /// `/display\s*:\s*none\s*;?/gi` from line 63.
 ///
 /// Spelled letter by letter rather than with `(?i)`: Rust's case-insensitivity is Unicode simple
@@ -82,7 +74,7 @@ const JS_SPACE: &str = concat!(
 /// `i` flag without `u` refuses any fold that crosses the ASCII boundary.
 static DISPLAY_NONE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        "[dD][iI][sS][pP][lL][aA][yY]{JS_SPACE}*:{JS_SPACE}*[nN][oO][nN][eE]{JS_SPACE}*;?"
+        "[dD][iI][sS][pP][lL][aA][yY][{JS_WHITESPACE_CLASS}]*:[{JS_WHITESPACE_CLASS}]*[nN][oO][nN][eE][{JS_WHITESPACE_CLASS}]*;?"
     ))
     .unwrap()
 });

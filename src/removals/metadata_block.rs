@@ -10,6 +10,7 @@
 //! reachable from real crawl text, so each class is spelled out below instead of borrowed from
 //! Rust's shorthand.
 
+use crate::text::JS_WHITESPACE_CLASS;
 use crate::text::{js_trim, utf16_len};
 use dom_query::{Matcher, NodeRef, Selection};
 use regex::Regex;
@@ -28,13 +29,6 @@ const MONTH: &str = concat!(
     r"|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 );
 
-/// The character set JavaScript's `\s` matches, as character-class body text.
-///
-/// `WhiteSpace` + `LineTerminator`: not Rust's `\s` (the `White_Space` property), which drops
-/// U+FEFF and adds U+0085.
-const JS_SPACE: &str =
-    r"\t\n\x0B\f\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
-
 /// Matches dates: "March 24, 2026", "24 March 2026", or "2026-04-07".
 ///
 /// Three deliberate departures from writing this with Rust's shorthand classes, all of them to
@@ -42,7 +36,7 @@ const JS_SPACE: &str =
 ///
 /// * `[0-9]` not `\d` -- Rust's `\d` is the `Nd` category, so it would accept Arabic-Indic digits
 ///   ("٢٠٢٦-٠١-٠٢") that JavaScript's ASCII `\d` rejects.
-/// * [`JS_SPACE`] not `\s` -- see above.
+/// * [`JS_WHITESPACE_CLASS`] not `\s` -- see above.
 /// * `(?-u:\b)` not `\b` -- Rust's `\b` is a Unicode word boundary, so "Publié2026-04-07" would
 ///   have no boundary before the year (é is a word character) where JavaScript, whose `\w` is
 ///   ASCII, does. ASCII `\b` can only ever match at a UTF-8 codepoint boundary, so unlike
@@ -51,8 +45,8 @@ const JS_SPACE: &str =
 /// Only `is_match` is used, so Rust's leftmost-first search and JavaScript's backtracking agree:
 /// they can disagree about *which* span matches, never about whether one exists.
 static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    let sp = format!("[{JS_SPACE}]");
-    let sp_or_comma = format!("[{JS_SPACE},]");
+    let sp = format!("[{JS_WHITESPACE_CLASS}]");
+    let sp_or_comma = format!("[{JS_WHITESPACE_CLASS},]");
     let day = "[0-9]{1,2}";
     let year = "[0-9]{4}";
     let month_first = format!("{MONTH}{sp}+{day}{sp_or_comma}+{year}");

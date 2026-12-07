@@ -23,6 +23,7 @@
 //!   same mutation; see [`serialize_normalized_mathml`].
 
 use crate::dom::{attr_eq, select_all_optional as query_all, select_first_optional as query_first};
+use crate::text::JS_WHITESPACE_CLASS;
 use crate::text::{escape_attr, escape_text, is_js_whitespace, js_trim};
 use dom_query::{Document, Matcher, NodeId, NodeRef};
 use regex::Regex;
@@ -300,22 +301,12 @@ static KATEX_MENTION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)kat
 static LATEX_CMD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\[a-zA-Z]").unwrap());
 static LATEX_STRUCT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[_^{}]").unwrap());
 
-/// ECMAScript's `\s` spelled out: WhiteSpace + LineTerminator + U+FEFF.
-///
-/// Rust's `\s` is the Unicode `White_Space` property, which *includes* U+0085 (NEL) and
-/// *excludes* U+FEFF -- the two classes disagree on exactly those two characters. Both turn up
-/// in scraped text, and both sit inside the `$...$` delimiter rule below.
-const JS_WS_CLASS: &str = concat!(
-    r"\t\n\x0B\f\r \u{a0}\u{1680}\u{2000}-\u{200a}",
-    r"\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
-);
-
 /// Combined regex for LaTeX delimiters, ordered so longer/greedier delimiters match first:
 /// `$$...$$`, `\[...\]`, `$...$`, `\(...\)`. `(?s).` stands in for upstream's `[\s\S]`.
 static LATEX_DELIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
         r"(?s)\$\$(.+?)\$\$|\\\[(.+?)\\\]|\$([^{ws}$][^$]*[^{ws}$]|[^{ws}$])\$|\\\((.+?)\\\)",
-        ws = JS_WS_CLASS
+        ws = JS_WHITESPACE_CLASS
     ))
     .unwrap()
 });
@@ -573,98 +564,38 @@ fn convert_mjx_node(node: &NodeRef<'_>, depth: usize, glyphs: bool) -> Vec<Strin
         }];
     }
 
-    if MJX_STRUCTURAL_TAGS.contains(&name) {
-        return vec![build_el(
-            name,
-            &flatten_mjx_children(Some(*node), None, depth, glyphs),
-        )];
-    }
-
-    match name {
-        "mfrac" => {
-            // `querySelector`, not a direct-child lookup: upstream reaches through whatever
-            // layout wrappers CHTML put in between.
-            let num = wrap_parts(flatten_mjx_children(
-                query_first(node, &MJX_NUM),
-                None,
-                depth,
-                glyphs,
-            ));
-            let den = wrap_parts(flatten_mjx_children(
-                query_first(node, &MJX_DEN),
-                None,
-                depth,
-                glyphs,
-            ));
-            vec![build_el("mfrac", &[num, den])]
-        }
-        "msqrt" => {
-            // The radicand sits in mjx-box; mjx-surd holds the root glyph, implicit in MathML.
-            let boxed = query_first(node, &MJX_BOX).or(Some(*node));
-            vec![build_el(
-                "msqrt",
-                &flatten_mjx_children(boxed, None, depth, glyphs),
-            )]
-        }
-        "msub" | "msup" => {
+    let children = |parent, skip| flatten_mjx_children(parent, skip, depth, glyphs);
+    let slot = |selector| wrap_parts(children(query_first(node, selector), None));
+    let parts = match name {
+        // Descendant queries reach through the intervening CHTML layout wrappers.
+        "mfrac" => vec![slot(&MJX_NUM), slot(&MJX_DEN)],
+        // The surd is implicit. Prefer the box holding the radicand.
+        "msqrt" => children(query_first(node, &MJX_BOX).or(Some(*node)), None),
+        "msub" | "msup" | "msubsup" => {
             let script = direct_child(node, "mjx-script");
-            let base = wrap_parts(flatten_mjx_children(Some(*node), script, depth, glyphs));
-            let sup = wrap_parts(flatten_mjx_children(script, None, depth, glyphs));
-            vec![build_el(name, &[base, sup])]
-        }
-        "msubsup" => {
-            let script = direct_child(node, "mjx-script");
-            let base = wrap_parts(flatten_mjx_children(Some(*node), script, depth, glyphs));
-            // CHTML stacks the script as [sup, sub] (top->bottom); MathML msubsup expects
-            // [base, sub, sup], so the script parts are reversed.
-            let parts = flatten_mjx_children(script, None, depth, glyphs);
-            let empty = "<mrow></mrow>".to_string();
-            let (sub, sup) = if parts.len() > 1 {
-                (parts[parts.len() - 1].clone(), parts[0].clone())
+            let base = wrap_parts(children(Some(*node), script));
+            let mut parts = children(script, None);
+            if name == "msubsup" {
+                // CHTML puts the superscript first. MathML puts the subscript first.
+                let sub = parts.pop().unwrap_or_else(|| wrap_parts(Vec::new()));
+                let sup = parts
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| wrap_parts(Vec::new()));
+                vec![base, sub, sup]
             } else {
-                (parts.first().cloned().unwrap_or(empty.clone()), empty)
-            };
-            vec![build_el("msubsup", &[base, sub, sup])]
-        }
-        "munder" | "mover" | "munderover" => {
-            // CHTML lays limits out as [over?, box[ munder[ base, under? ] ]]; read the role
-            // wrappers directly and emit MathML order.
-            let base = wrap_parts(flatten_mjx_children(
-                query_first(node, &MJX_BASE),
-                None,
-                depth,
-                glyphs,
-            ));
-            let under = query_first(node, &MJX_UNDER);
-            let over = query_first(node, &MJX_OVER);
-            match name {
-                "munder" => vec![build_el(
-                    "munder",
-                    &[
-                        base,
-                        wrap_parts(flatten_mjx_children(under, None, depth, glyphs)),
-                    ],
-                )],
-                "mover" => vec![build_el(
-                    "mover",
-                    &[
-                        base,
-                        wrap_parts(flatten_mjx_children(over, None, depth, glyphs)),
-                    ],
-                )],
-                _ => vec![build_el(
-                    "munderover",
-                    &[
-                        base,
-                        wrap_parts(flatten_mjx_children(under, None, depth, glyphs)),
-                        wrap_parts(flatten_mjx_children(over, None, depth, glyphs)),
-                    ],
-                )],
+                vec![base, wrap_parts(parts)]
             }
         }
-        // Layout wrapper (mjx-frac, mjx-num, mjx-box, mjx-script, ...): transparent.
-        _ => flatten_mjx_children(Some(*node), None, depth, glyphs),
-    }
+        // CHTML box order differs from MathML slot order.
+        "munder" => vec![slot(&MJX_BASE), slot(&MJX_UNDER)],
+        "mover" => vec![slot(&MJX_BASE), slot(&MJX_OVER)],
+        "munderover" => vec![slot(&MJX_BASE), slot(&MJX_UNDER), slot(&MJX_OVER)],
+        name if MJX_STRUCTURAL_TAGS.contains(&name) => children(Some(*node), None),
+        // Layout wrappers are transparent.
+        _ => return children(Some(*node), None),
+    };
+    vec![build_el(name, &parts)]
 }
 
 /// Rebuild a `<math>` element from a MathJax CHTML `mjx-math` render tree.

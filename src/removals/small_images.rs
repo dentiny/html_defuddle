@@ -25,23 +25,13 @@
 //! `logDebug` has no counterpart here; as in `hidden.rs`, the passes return their counts instead.
 
 use crate::text::is_js_whitespace;
+use crate::text::JS_WHITESPACE_CLASS;
 use dom_query::{Document, NodeRef};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use crate::dom::{class_name, closest, tag_name};
-
-/// ECMAScript's `\s`, as the body of a regex character class.
-///
-/// Deliberately not the regex crate's `\s`, which is the Unicode `White_Space` property: that
-/// *includes* U+0085 NEL and *excludes* U+FEFF, and ECMAScript's set is the other way round.
-/// Same trap as `str::trim` versus `String.prototype.trim`, and it decides real cases -- see
-/// `is_js_whitespace` and the NEL test below.
-const JS_WS: &str = concat!(
-    r"\t\n\x0B\x0C\r \u{a0}\u{1680}\u{2000}-\u{200a}",
-    r"\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
-);
 
 /// The lazy-load attributes that count as an alternative source in `removeSmallImages`.
 const ALT_SRC_ATTRIBUTES: [&str; 5] = [
@@ -54,22 +44,34 @@ const ALT_SRC_ATTRIBUTES: [&str; 5] = [
 
 // Upstream's `\d` is ASCII-only (no `u` flag); the regex crate's `\d` is Unicode and would also
 // match e.g. Arabic-Indic digits, which `parseInt` then rejects. Spelled `[0-9]` throughout.
-static STYLE_WIDTH_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"width[{JS_WS}]*:[{JS_WS}]*([0-9]+)")).unwrap());
-static STYLE_HEIGHT_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"height[{JS_WS}]*:[{JS_WS}]*([0-9]+)")).unwrap());
+static STYLE_WIDTH_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"width[{JS_WHITESPACE_CLASS}]*:[{JS_WHITESPACE_CLASS}]*([0-9]+)"
+    ))
+    .unwrap()
+});
+static STYLE_HEIGHT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"height[{JS_WHITESPACE_CLASS}]*:[{JS_WHITESPACE_CLASS}]*([0-9]+)"
+    ))
+    .unwrap()
+});
 
 /// Width hints in CDN image URLs: `?w=48`, `&width=48`, `/w:48/`, `/width:48/`.
 static URL_WIDTH_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:width[=:/]|[/,?&]w[_:=])([0-9]+)").unwrap());
 
 /// The `1x` descriptor entry of a srcset, upstream's `/(\S+)\s+1x/`.
-static SRCSET_ONE_X: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"([^{JS_WS}]+)[{JS_WS}]+1x")).unwrap());
+static SRCSET_ONE_X: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"([^{JS_WHITESPACE_CLASS}]+)[{JS_WHITESPACE_CLASS}]+1x"
+    ))
+    .unwrap()
+});
 
 /// Upstream's `viewBox.split(/[\s,]+/)`.
 static VIEW_BOX_SEPARATOR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"[{JS_WS},]+")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"[{JS_WHITESPACE_CLASS},]+")).unwrap());
 
 /// `LOOKS_LIKE_LATEX_RE` from `elements/math.base.ts:475`.
 static LOOKS_LIKE_LATEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\[a-zA-Z]{2,}").unwrap());

@@ -20,6 +20,7 @@
 //!   decision -- a space next to an element satisfies `hasSpace` whether or not it was merged
 //!   into its neighbour.
 
+use crate::text::JS_WHITESPACE_CLASS;
 use dom_query::NodeRef;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -27,16 +28,6 @@ use std::sync::LazyLock;
 use crate::constants::INLINE_ELEMENTS;
 use crate::dom::tag_name;
 use crate::standardize::br_elements::{is_footnote_ref, move_whitespace_outside, Side};
-
-/// The characters JavaScript's `\s` matches, as the body of a regex character class.
-///
-/// Rust's `\s` is `\p{White_Space}`, a different set: it adds U+0085 and drops U+FEFF. U+FEFF is
-/// one of the invisible characters this whole pass is about, so the difference is not academic
-/// and the class is spelled out rather than delegated to `\s`.
-const JS_SPACE: &str = concat!(
-    r" \t\n\x0B\x0C\r\u{A0}\u{1680}\u{2000}-\u{200A}",
-    r"\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}"
-);
 
 /// Text nodes upstream deletes outright: empty, or nothing but invisible characters.
 ///
@@ -48,7 +39,7 @@ static NEWLINES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\n\r]+").unwra
 static TABS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\t+").unwrap());
 static REPEATED_SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" {2,}").unwrap());
 static SPACE_BEFORE_PUNCTUATION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"[{JS_SPACE}]+([,.!?:;])")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"[{JS_WHITESPACE_CLASS}]+([,.!?:;])")).unwrap());
 static ZERO_WIDTH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\u{200B}\u{200D}\u{200E}\u{200F}\u{FEFF}]+").unwrap());
 static REPEATED_NBSP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\u{A0}{2,}").unwrap());
@@ -68,7 +59,7 @@ const NEXT_PUNCTUATION: &[char] = &[',', '.', '!', '?', ':', ';', ')', ']'];
 
 /// Upstream's `/[,.!?:;(\[]\s*$/`: the *preceding* node ends in punctuation, bar whitespace.
 static PUNCTUATION_AT_END: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"[,.!?:;(\[][{JS_SPACE}]*$")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"[,.!?:;(\[][{JS_WHITESPACE_CLASS}]*$")).unwrap());
 
 /// Upstream's `getComputedStyle(node)?.display === 'block'`, which is never true here.
 ///

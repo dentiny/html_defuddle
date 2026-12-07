@@ -27,6 +27,7 @@
 //!   ported patterns spell it `[0-9]`.
 
 use crate::dom::{select_all_optional as qsa, select_first_optional as qs};
+use crate::text::JS_WHITESPACE_CLASS;
 use crate::text::{escape_attr, escape_text, is_js_whitespace, js_trim};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -44,18 +45,8 @@ use crate::standardize::dividers::remove_orphaned_dividers;
 // JavaScript compatibility shims
 // ---------------------------------------------------------------------------------------------
 
-/// The characters ECMAScript's `WhiteSpace` and `LineTerminator` productions cover, as a regex
-/// character-class body.
-///
-/// Not the same set as Rust's `\s`: U+FEFF is here and U+0085 is not. Both differences are
-/// reachable from crawl data -- a BOM glued to a marker, a NEL from a Windows-1252 mis-decode.
-const JS_WS_INNER: &str = concat!(
-    r"\t\n\x{b}\x{c}\r \x{a0}\x{feff}\x{1680}",
-    r"\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}"
-);
-
-/// [`JS_WS_INNER`] as a complete character class, for interpolation into ported patterns.
-static JS_WS: LazyLock<String> = LazyLock::new(|| format!("[{}]", JS_WS_INNER));
+/// [`JS_WHITESPACE_CLASS`] as a complete character class, for interpolation into ported patterns.
+static JS_WS: LazyLock<String> = LazyLock::new(|| format!("[{}]", JS_WHITESPACE_CLASS));
 
 /// `parseInt(s, 10)`, returning `None` for JavaScript's `NaN`.
 ///
@@ -132,8 +123,9 @@ static LEADING_NUM_DOT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^[0-9]+\.{ws}*", ws = *JS_WS)).unwrap());
 static LEADING_WS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^{ws}+", ws = *JS_WS)).unwrap());
-static BACKREF_RESIDUE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^[{inner}\^,.;]*$", inner = JS_WS_INNER)).unwrap());
+static BACKREF_RESIDUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^[{inner}\^,.;]*$", inner = JS_WHITESPACE_CLASS)).unwrap()
+});
 static BLANK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^{ws}*$", ws = *JS_WS)).unwrap());
 
@@ -447,6 +439,30 @@ struct CollectState<'a> {
 struct NumberedParagraph<'a> {
     num: i64,
     el: NodeRef<'a>,
+}
+
+/// Read export IDs and sort definitions by number, preserving the order of equal IDs.
+fn numbered_exports<'a>(
+    nodes: Vec<NodeRef<'a>>,
+    pattern: &Regex,
+    id: impl Fn(&NodeRef<'a>) -> String,
+) -> Vec<(i64, NodeRef<'a>)> {
+    let mut pairs: Vec<_> = nodes
+        .into_iter()
+        .filter_map(|node| {
+            let id = id(&node);
+            let captures = pattern.captures(&id)?;
+            Some((js_parse_int(&captures[1])?, node))
+        })
+        .collect();
+    pairs.sort_by_key(|(number, _)| *number);
+    pairs
+}
+
+fn positive_decimal(text: &str) -> Option<i64> {
+    let text = js_trim(text);
+    let number = js_parse_int(text)?;
+    (number >= 1 && number.to_string() == text).then_some(number)
 }
 
 /// `fnref:N` for the first reference to a footnote, `fnref:N-K` for the Kth after that.
@@ -1025,16 +1041,9 @@ impl<'a> FootnoteHandler<'a> {
             return;
         }
 
-        let mut pairs: Vec<(i64, NodeRef<'a>)> = Vec::new();
-        for anchor in word_backrefs {
-            if let Some(caps) = FTNREF_RE.captures(&get_href_fragment(Some(&anchor))) {
-                if let Some(num) = js_parse_int(&caps[1]) {
-                    pairs.push((num, anchor));
-                }
-            }
-        }
-        // JavaScript's `Array.prototype.sort` is stable, as is `sort_by_key`.
-        pairs.sort_by_key(|(num, _)| *num);
+        let pairs = numbered_exports(word_backrefs, &FTNREF_RE, |anchor| {
+            get_href_fragment(Some(anchor))
+        });
 
         for (num, anchor) in pairs {
             let original_id = format!("_ftn{num}");
@@ -1080,20 +1089,10 @@ impl<'a> FootnoteHandler<'a> {
 
     /// Google Docs/Sites: `p[id^="ftnt"]` with back-link `a[href*="#ftnt_ref"]`.
     fn try_google_docs(&mut self, element: &NodeRef<'a>, state: &mut CollectState<'a>) {
-        let mut gdoc_pairs: Vec<(i64, NodeRef<'a>)> = Vec::new();
-        for p in qsa(element, &P_ID_FTNT) {
-            if let Some(caps) = FTNT_RE.captures(&dom_id(&p)) {
-                if let Some(num) = js_parse_int(&caps[1]) {
-                    gdoc_pairs.push((num, p));
-                }
-            }
-        }
-
+        let gdoc_pairs = numbered_exports(qsa(element, &P_ID_FTNT), &FTNT_RE, dom_id);
         if gdoc_pairs.len() < 2 {
             return;
         }
-
-        gdoc_pairs.sort_by_key(|(num, _)| *num);
         for (num, el) in &gdoc_pairs {
             let original_id = format!("ftnt{num}");
             if state.processed_ids.contains(&original_id) {
@@ -1178,21 +1177,15 @@ impl<'a> FootnoteHandler<'a> {
     /// The "footnote" class is a strong enough signal that we don't require cross-validation
     /// or a minimum count, so even a single footnote is detected.
     fn try_class_footnote(&mut self, element: &NodeRef<'a>, state: &mut CollectState<'a>) {
-        let mut footnote_paragraphs: Vec<NumberedParagraph<'a>> = Vec::new();
-        for p in qsa(element, &P_FOOTNOTE) {
-            if let Some(num) = self.parse_footnote_num(&p) {
-                footnote_paragraphs.push(NumberedParagraph { num, el: p });
+        for np in qsa(element, &P_FOOTNOTE)
+            .into_iter()
+            .filter_map(Self::numbered_paragraph)
+        {
+            if let Some(content) = self.strip_marker_and_wrap(&np.el) {
+                Self::add_footnote(state, &np.num.to_string(), content, None);
             }
+            self.pending_removals.push(np.el);
         }
-
-        for np in &footnote_paragraphs {
-            let Some(content) = self.strip_marker_and_wrap(&np.el) else {
-                continue;
-            };
-            Self::add_footnote(state, &np.num.to_string(), content, None);
-        }
-        self.pending_removals
-            .extend(footnote_paragraphs.iter().map(|p| p.el));
     }
 
     /// Labeled footnote sections: a container whose class/id contains "footnote" and whose first
@@ -1311,12 +1304,10 @@ impl<'a> FootnoteHandler<'a> {
         container: &NodeRef<'a>,
         state: &mut CollectState<'a>,
     ) -> bool {
-        let mut paragraphs: Vec<NumberedParagraph<'a>> = Vec::new();
-        for p in qsa(container, &P) {
-            if let Some(num) = self.parse_footnote_num(&p) {
-                paragraphs.push(NumberedParagraph { num, el: p });
-            }
-        }
+        let paragraphs: Vec<_> = qsa(container, &P)
+            .into_iter()
+            .filter_map(Self::numbered_paragraph)
+            .collect();
 
         if paragraphs.is_empty() {
             return false;
@@ -1391,7 +1382,7 @@ impl<'a> FootnoteHandler<'a> {
     /// Clone `el`, drop its leading marker element and wrap the result in a `<div>`.
     ///
     /// The *first element child* is removed unconditionally -- not only a `<sup>`. Every caller
-    /// has already run the element through [`Self::parse_footnote_num`], so that child is always
+    /// has already run the element through [`Self::numbered_paragraph`], so that child is always
     /// the marker.
     fn strip_marker_and_wrap(&self, el: &NodeRef<'a>) -> Option<NodeRef<'a>> {
         let content_div = self.create("div")?;
@@ -1416,29 +1407,17 @@ impl<'a> FootnoteHandler<'a> {
     /// The marker must be the very first child node (no preceding text) and must be a `<sup>`,
     /// a `<strong>`, or a `<sup>` wrapped in `<b>`/`<strong>`; its text must be exactly the
     /// decimal form of a number >= 1.
-    fn parse_footnote_num(&self, el: &NodeRef<'a>) -> Option<i64> {
-        let first_child = el.first_child()?;
-        let first_element = el.element_children().first().copied()?;
-        if first_element.id != first_child.id {
-            return None;
-        }
-
-        let mut first = first_element;
-        let mut tag = tag_name(&first);
-        if is_bold_wrapped_sup(&first) {
-            first = first.element_children().first().copied()?;
-            tag = "sup".to_string();
-        }
-        if tag != "sup" && tag != "strong" {
-            return None;
-        }
-        let num_text = js_trim(&first.text()).to_string();
-        let num = js_parse_int(&num_text)?;
-        if num >= 1 && num.to_string() == num_text {
-            Some(num)
+    fn numbered_paragraph(el: NodeRef<'a>) -> Option<NumberedParagraph<'a>> {
+        let first = el.first_child().filter(NodeRef::is_element)?;
+        let marker = if is_bold_wrapped_sup(&first) {
+            first.element_children().into_iter().next()?
+        } else if matches!(tag_name(&first).as_str(), "sup" | "strong") {
+            first
         } else {
-            None
-        }
+            return None;
+        };
+        let num = positive_decimal(&marker.text())?;
+        Some(NumberedParagraph { num, el })
     }
 
     /// True when at least two of the candidate numbers also appear as bare `<sup>N</sup>` markers
@@ -1453,11 +1432,8 @@ impl<'a> FootnoteHandler<'a> {
             if qs(&sup, &ANY_A).is_some() {
                 continue; // already standardized or linked
             }
-            let text = js_trim(&sup.text()).to_string();
-            if let Some(n) = js_parse_int(&text) {
-                if n >= 1 && n.to_string() == text && numbered_nums.contains(&n) {
-                    matched_nums.insert(n);
-                }
+            if let Some(n) = positive_decimal(&sup.text()).filter(|n| numbered_nums.contains(n)) {
+                matched_nums.insert(n);
             }
         }
         matched_nums.len() >= 2
@@ -1483,12 +1459,11 @@ impl<'a> FootnoteHandler<'a> {
                 continue;
             }
 
-            let mut paragraphs: Vec<NumberedParagraph<'a>> = Vec::new();
-            for child in children.iter().skip(i + 1) {
-                if let Some(num) = self.parse_footnote_num(child) {
-                    paragraphs.push(NumberedParagraph { num, el: *child });
-                }
-            }
+            let paragraphs: Vec<_> = children[i + 1..]
+                .iter()
+                .copied()
+                .filter_map(Self::numbered_paragraph)
+                .collect();
 
             if paragraphs.len() >= 2 && self.cross_validate(element, &paragraphs) {
                 return Some((paragraphs, children[i..].to_vec()));
@@ -1504,8 +1479,8 @@ impl<'a> FootnoteHandler<'a> {
             let tag = tag_name(&child);
 
             if tag == "p" {
-                if let Some(num) = self.parse_footnote_num(&child) {
-                    trailing_numbered.insert(0, NumberedParagraph { num, el: child });
+                if let Some(paragraph) = Self::numbered_paragraph(child) {
+                    trailing_numbered.push(paragraph);
                     first_footnote_idx = i as isize;
                     continue;
                 }
@@ -1518,6 +1493,7 @@ impl<'a> FootnoteHandler<'a> {
             break; // any other element (heading, div, ...) -- stop
         }
 
+        trailing_numbered.reverse();
         if trailing_numbered.len() >= 2 && self.cross_validate(element, &trailing_numbered) {
             let mut to_remove: Vec<NodeRef<'a>> = children[first_footnote_idx as usize..].to_vec();
 
@@ -1536,12 +1512,11 @@ impl<'a> FootnoteHandler<'a> {
         // Strategy 3: catches footnotes followed by non-footnote trailing content, or footnotes
         // in a different container than the last <p>.
         let half_para_idx = all_ps.len() / 2;
-        let mut scattered: Vec<NumberedParagraph<'a>> = Vec::new();
-        for p in all_ps.iter().skip(half_para_idx) {
-            if let Some(num) = self.parse_footnote_num(p) {
-                scattered.push(NumberedParagraph { num, el: *p });
-            }
-        }
+        let scattered: Vec<_> = all_ps
+            .into_iter()
+            .skip(half_para_idx)
+            .filter_map(Self::numbered_paragraph)
+            .collect();
 
         if scattered.len() >= 2 && self.cross_validate(element, &scattered) {
             let to_remove = scattered.iter().map(|p| p.el).collect();

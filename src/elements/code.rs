@@ -33,6 +33,7 @@
 //! replaced writes into the same orphaned subtree, and it counts both.
 
 use crate::dom::{parent_element, select_all as select, select_first};
+use crate::text::JS_WHITESPACE_CLASS;
 use crate::text::{escape_attr, escape_text, is_js_whitespace, js_trim};
 use dom_query::{Matcher, NodeRef};
 use regex::Regex;
@@ -45,14 +46,6 @@ use crate::dom::{class_name, closest_match, compile, contains, count_words, tag_
 fn matcher(selector: &str) -> Matcher {
     compile(selector).expect("selector literal in code.rs must compile")
 }
-
-/// JavaScript's `\s` as a character-class body: WhiteSpace + LineTerminator.
-///
-/// Rust's `\s` is `\p{White_Space}`, which adds U+0085 and drops U+FEFF. Class tokens are split
-/// on *ASCII* whitespace by the DOM's ordered-set parser, so a token can legitimately contain
-/// U+00A0 and the distinction reaches the fallback pattern below.
-const JS_WS_CLASS: &str =
-    r"\t\n\x0B\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
 
 /// `HIGHLIGHTER_PATTERNS` (lines 4-16), in upstream's order -- the first hit wins.
 ///
@@ -72,7 +65,7 @@ static HIGHLIGHTER_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // fallback
         Regex::new(&format!(
             r"(?i)(?:^|[{ws}])(?:language|lang|brush|syntax)-([A-Za-z0-9_]+)(?:[{ws}]|$)",
-            ws = JS_WS_CLASS
+            ws = JS_WHITESPACE_CLASS
         ))
         .unwrap(),
     ]

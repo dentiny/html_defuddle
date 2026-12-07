@@ -330,8 +330,8 @@ fn collect_meta_tags(doc: &Document) -> Vec<MetaTag> {
             _ => continue,
         };
         tags.push(MetaTag {
-            name: meta.attr("name").map(|v| v.to_string()),
-            property: meta.attr("property").map(|v| v.to_string()),
+            name: meta.attr("name").map(|v| v.to_lowercase()),
+            property: meta.attr("property").map(|v| v.to_lowercase()),
             content: decode_html_entities(&content),
         });
     }
@@ -345,46 +345,32 @@ enum MetaAttr {
     Property,
 }
 
-/// `getMetaContents(metaTags, "name", value)` (line 604).
-fn meta_names(tags: &[MetaTag], value: &str) -> Vec<String> {
-    meta_contents(tags, MetaAttr::Name, value)
-}
-
-/// `getMetaContents(metaTags, "property", value)` (line 604).
-fn meta_props(tags: &[MetaTag], value: &str) -> Vec<String> {
-    meta_contents(tags, MetaAttr::Property, value)
-}
-
-/// `getMetaContent(metaTags, "name", value)` (line 600): the first match, or `""`.
 fn meta_name(tags: &[MetaTag], value: &str) -> String {
-    meta_names(tags, value)
-        .into_iter()
+    meta_contents(tags, MetaAttr::Name, value)
         .next()
         .unwrap_or_default()
 }
 
-/// `getMetaContent(metaTags, "property", value)` (line 600).
 fn meta_prop(tags: &[MetaTag], value: &str) -> String {
-    meta_props(tags, value)
-        .into_iter()
+    meta_contents(tags, MetaAttr::Property, value)
         .next()
         .unwrap_or_default()
 }
 
-fn meta_contents(tags: &[MetaTag], attr: MetaAttr, value: &str) -> Vec<String> {
+/// Document-order matches. A whitespace-only first match still belongs to the caller.
+fn meta_contents<'a>(
+    tags: &'a [MetaTag],
+    attr: MetaAttr,
+    value: &str,
+) -> impl Iterator<Item = String> + 'a {
     let wanted = value.to_lowercase();
-    tags.iter()
-        .filter(|t| {
-            let attribute_value = match attr {
-                MetaAttr::Name => t.name.as_deref(),
-                MetaAttr::Property => t.property.as_deref(),
-            };
-            // `attributeValue?.toLowerCase() === value.toLowerCase()`: an absent attribute is
-            // `undefined`, which never equals a string.
-            attribute_value.is_some_and(|a| a.to_lowercase() == wanted)
-        })
-        .map(|t| js_trim(&t.content).to_string())
-        .collect()
+    tags.iter().filter_map(move |tag| {
+        let key = match attr {
+            MetaAttr::Name => tag.name.as_deref(),
+            MetaAttr::Property => tag.property.as_deref(),
+        };
+        (key == Some(wanted.as_str())).then(|| js_trim(&tag.content).to_string())
+    })
 }
 
 /// `decodeHTMLEntities` (`utils/dom.ts` 29): assign to `textarea.innerHTML`, read `value`.
@@ -756,13 +742,11 @@ fn get_author(doc: &Document, schema: &Value, meta: &[MetaTag]) -> String {
     }
 
     // Research-paper conventions: repeated tags, one author each, often "Surname, Given".
-    let mut authors_strings: Vec<String> = meta_names(meta, "citation_author")
-        .into_iter()
+    let mut authors_strings: Vec<String> = meta_contents(meta, MetaAttr::Name, "citation_author")
         .filter(|s| !is_placeholder_value(s))
         .collect();
     if authors_strings.is_empty() {
-        authors_strings = meta_props(meta, "dc.creator")
-            .into_iter()
+        authors_strings = meta_contents(meta, MetaAttr::Property, "dc.creator")
             .filter(|s| !is_placeholder_value(s))
             .collect();
     }
@@ -1333,41 +1317,22 @@ fn get_image(schema: &Value, meta: &[MetaTag]) -> String {
 
 /// `getLanguage` (line 503).
 fn get_language(doc: &Document, schema: &Value, meta: &[MetaTag]) -> String {
-    // 1. <html lang="...">
-    let html_lang = select_first(doc, &HTML)
-        .and_then(|n| n.attr("lang"))
-        .map(|v| js_trim(&v).to_string())
-        .unwrap_or_default();
-    if !html_lang.is_empty() {
-        return normalize_lang_code(&html_lang);
-    }
+    // The http-equiv value must come directly from the DOM. Meta lookups only key on name/property.
+    let language = first_truthy(&[
+        &|| selected_attr(doc, &HTML, "lang"),
+        &|| meta_name(meta, "content-language"),
+        &|| meta_prop(meta, "og:locale"),
+        &|| selected_attr(doc, &HTTP_EQUIV_LANG, "content"),
+        &|| get_schema_property(schema, "inLanguage"),
+    ]);
+    normalize_lang_code(&language)
+}
 
-    // 2. Content-Language meta tag
-    let mut content_lang = meta_name(meta, "content-language");
-    if content_lang.is_empty() {
-        content_lang = meta_prop(meta, "og:locale");
-    }
-    if !content_lang.is_empty() {
-        return normalize_lang_code(&content_lang);
-    }
-
-    // 3. http-equiv Content-Language, read straight off the DOM: `_collectMetaTags` keys on
-    // `name`/`property` only, so an http-equiv tag never reaches the collection above.
-    let http_equiv_lang = select_first(doc, &HTTP_EQUIV_LANG)
-        .and_then(|n| n.attr("content"))
-        .map(|v| js_trim(&v).to_string())
-        .unwrap_or_default();
-    if !http_equiv_lang.is_empty() {
-        return normalize_lang_code(&http_equiv_lang);
-    }
-
-    // 4. Schema.org
-    let schema_lang = get_schema_property(schema, "inLanguage");
-    if !schema_lang.is_empty() {
-        return normalize_lang_code(&schema_lang);
-    }
-
-    String::new()
+fn selected_attr(doc: &Document, matcher: &Matcher, name: &str) -> String {
+    select_first(doc, matcher)
+        .and_then(|node| node.attr(name))
+        .map(|value| js_trim(&value).to_string())
+        .unwrap_or_default()
 }
 
 /// Normalizes a language code to BCP 47 (`en_US` -> `en-US`), as og:locale needs.
@@ -1415,13 +1380,7 @@ fn get_published(doc: &Document, schema: &Value, meta: &[MetaTag], url: &str) ->
         &|| get_schema_property(schema, "datePublished"),
         &|| meta_name(meta, "publishDate"),
         &|| meta_prop(meta, "article:published_time"),
-        &|| {
-            // `(el as HTMLElement).title` reflects the attribute and is `""` when absent.
-            select_first(doc, &ABBR_PUBLISHED)
-                .and_then(|n| n.attr("title"))
-                .map(|v| js_trim(&v).to_string())
-                .unwrap_or_default()
-        },
+        &|| selected_attr(doc, &ABBR_PUBLISHED, "title"),
         &|| get_time_element(doc, url),
         &|| meta_name(meta, "sailthru.date"),
     ]);
@@ -1434,15 +1393,10 @@ fn get_published(doc: &Document, schema: &Value, meta: &[MetaTag], url: &str) ->
     let Some(h1) = select_first(doc, &H1) else {
         return String::new();
     };
-    let found = first_valid(&[
+    first_valid(&[
         &|| scan_for_date(h1.next_element_sibling(), true, false),
         &|| scan_for_date(h1.prev_element_sibling(), false, true),
-    ]);
-    if !found.is_empty() {
-        return found;
-    }
-
-    String::new()
+    ])
 }
 
 /// `scan` (line 570): up to three siblings in one direction.

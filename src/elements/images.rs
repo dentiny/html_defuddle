@@ -862,55 +862,26 @@ fn process_img_element(element: &NodeRef<'_>) -> String {
 
 /// `processSourceElement` (lines 838-887).
 fn process_source_element(element: &NodeRef<'_>) -> String {
-    let mut src: Option<String> = None;
-    let mut srcset: Option<String> = None;
-    let mut extra: Vec<(String, String)> = Vec::new();
-
     let own_srcset = attr(element, "srcset");
-    if !own_srcset.is_empty() {
-        srcset = Some(own_srcset.clone());
-        if let Some(first) = extract_first_url_from_srcset(&own_srcset) {
-            if is_valid_image_url(&first) {
-                src = Some(first);
-            }
-        }
-    }
+    let srcset = (!own_srcset.is_empty()).then_some(own_srcset);
+    let mut src = srcset
+        .as_deref()
+        .and_then(extract_first_url_from_srcset)
+        .filter(|url| is_valid_image_url(url));
 
-    if let Some(parent) = element.parent() {
-        let imgs = select(&parent, &IMG);
-        let usable = imgs.iter().find(|img| {
-            let s = attr(img, "src");
-            !s.is_empty() && !is_base64_placeholder(&s) && !is_svg_data_url(&s)
+    let fallback = element.parent().and_then(|parent| {
+        let usable = select(&parent, &IMG).into_iter().find(|img| {
+            let src = attr(img, "src");
+            !src.is_empty() && !is_base64_placeholder(&src) && !is_svg_data_url(&src)
         });
-
-        if let Some(img) = usable {
-            for a in img.attrs() {
-                let name = a.name.local.to_string();
-                if name == "src" || name == "srcset" {
-                    continue;
-                }
-                extra.push((name, a.value.to_string()));
-            }
-            if !src.as_deref().is_some_and(is_valid_image_url) {
-                let img_src = attr(img, "src");
-                if is_valid_image_url(&img_src) {
-                    src = Some(img_src);
-                }
-            }
-        } else if let Some(img) = query_first(&parent, &IMG_DATA_SRC) {
-            for a in img.attrs() {
-                let name = a.name.local.to_string();
-                if name == "src" || name == "srcset" {
-                    continue;
-                }
-                extra.push((name, a.value.to_string()));
-            }
-            if !src.as_deref().is_some_and(is_valid_image_url) {
-                let data_src = attr(&img, "data-src");
-                if is_valid_image_url(&data_src) {
-                    src = Some(data_src);
-                }
-            }
+        usable
+            .map(|img| (img, "src"))
+            .or_else(|| query_first(&parent, &IMG_DATA_SRC).map(|img| (img, "data-src")))
+    });
+    if let Some((img, source_attr)) = fallback {
+        if src.is_none() {
+            let url = attr(&img, source_attr);
+            src = is_valid_image_url(&url).then_some(url);
         }
     }
 
@@ -921,8 +892,13 @@ fn process_source_element(element: &NodeRef<'_>) -> String {
     if let Some(src) = src {
         html.push_str(&format!(r#" src="{}""#, escape_attr(&src)));
     }
-    for (name, value) in extra {
-        html.push_str(&format!(r#" {}="{}""#, name, escape_attr(&value)));
+    if let Some((img, _)) = fallback {
+        for attribute in img.attrs() {
+            let name = attribute.name.local.as_str();
+            if !matches!(name, "src" | "srcset") {
+                html.push_str(&format!(r#" {}="{}""#, name, escape_attr(&attribute.value)));
+            }
+        }
     }
     html.push('>');
     html

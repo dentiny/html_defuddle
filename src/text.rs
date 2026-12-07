@@ -1,5 +1,11 @@
 //! ECMAScript string semantics and escaping for text inserted into HTML.
 
+/// JavaScript's `\s` as the body of a regex character class.
+pub(crate) const JS_WHITESPACE_CLASS: &str = concat!(
+    r"\t\n\x0B\f\r \u{a0}\u{1680}\u{2000}-\u{200a}",
+    r"\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
+);
+
 /// JavaScript whitespace includes U+FEFF and excludes U+0085.
 pub(crate) fn is_js_whitespace(c: char) -> bool {
     matches!(
