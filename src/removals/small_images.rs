@@ -24,6 +24,7 @@
 //!
 //! `logDebug` has no counterpart here; as in `hidden.rs`, the passes return their counts instead.
 
+use crate::srcset::candidates as srcset_candidates;
 use crate::text::is_js_whitespace;
 use crate::text::JS_WHITESPACE_CLASS;
 use dom_query::{Document, NodeRef};
@@ -60,14 +61,6 @@ static STYLE_HEIGHT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 /// Width hints in CDN image URLs: `?w=48`, `&width=48`, `/w:48/`, `/width:48/`.
 static URL_WIDTH_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:width[=:/]|[/,?&]w[_:=])([0-9]+)").unwrap());
-
-/// The `1x` descriptor entry of a srcset, upstream's `/(\S+)\s+1x/`.
-static SRCSET_ONE_X: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"([^{JS_WHITESPACE_CLASS}]+)[{JS_WHITESPACE_CLASS}]+1x"
-    ))
-    .unwrap()
-});
 
 /// Upstream's `viewBox.split(/[\s,]+/)`.
 static VIEW_BOX_SEPARATOR: LazyLock<Regex> =
@@ -379,8 +372,10 @@ pub fn find_small_images(
         // Fallback: with no explicit dimensions, a srcset 1x URL serving <=32px is an icon.
         if widths.is_empty() && heights.is_empty() && tag == "img" {
             let srcset = attr_or_empty(element, "srcset");
-            if let Some(one_x) = SRCSET_ONE_X.captures(&srcset) {
-                let url_width = capture_int(&URL_WIDTH_PATTERN, &one_x[1]);
+            if let Some(one_x) =
+                srcset_candidates(&srcset).find(|candidate| candidate.density == Some(1.0))
+            {
+                let url_width = capture_int(&URL_WIDTH_PATTERN, &one_x.url);
                 if url_width > 0.0 {
                     widths.push(url_width);
                 }

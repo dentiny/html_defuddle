@@ -18,6 +18,7 @@ pub mod find_content;
 pub mod metadata;
 pub mod removals;
 pub mod schema_rung;
+mod srcset;
 pub mod standardize;
 pub mod streamed;
 mod text;

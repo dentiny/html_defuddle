@@ -211,11 +211,8 @@ pub fn extract(doc: &Document, url: &str) -> Metadata {
 
     if !url.is_empty() {
         if let Some(parsed) = parse_url(&url) {
-            domain = parsed
-                .host
-                .strip_prefix("www.")
-                .unwrap_or(&parsed.host)
-                .to_string();
+            let host = parsed.host_str().unwrap_or_default();
+            domain = host.strip_prefix("www.").unwrap_or(host).to_string();
         }
     }
 
@@ -1364,7 +1361,7 @@ fn get_favicon(doc: &Document, base_url: &str, meta: &[MetaTag]) -> String {
     if !base_url.is_empty() && (base_url.starts_with("http://") || base_url.starts_with("https://"))
     {
         if let Some(parsed) = parse_url(base_url) {
-            return format!("{}/favicon.ico", parsed.origin());
+            return format!("{}/favicon.ico", parsed.origin().ascii_serialization());
         }
     }
 
@@ -1485,11 +1482,11 @@ fn is_linked_to_other_page(el: &NodeRef<'_>, page_url: &str) -> bool {
     let Some(target) = resolve_url(&current, &href) else {
         return false;
     };
-    if target.origin() != current.origin() {
+    if target.origin().ascii_serialization() != current.origin().ascii_serialization() {
         return false; // external link -- keep
     }
     let norm = |p: &str| p.trim_end_matches('/').to_string();
-    norm(&target.path) != norm(&current.path)
+    norm(target.path()) != norm(current.path())
 }
 
 /// `MONTH_MAP` (line 645).

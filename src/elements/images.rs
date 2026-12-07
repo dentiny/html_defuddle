@@ -19,6 +19,7 @@
 //! would be a pass that can never match anything.
 
 use crate::dom::{select_all as select, select_first as query_first};
+use crate::srcset::candidates as srcset_candidates;
 use crate::text::escape_text;
 use dom_query::{Document, Matcher, NodeRef};
 use regex::Regex;
@@ -69,9 +70,6 @@ static FILENAME_PATTERN: LazyLock<Regex> =
 static DATE_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap());
 static DIGITS_ONLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+$").unwrap());
-/// `(.+?)\s+(\d+(?:\.\d+)?[wx])` -- one srcset entry, URL then descriptor.
-static SRCSET_ENTRY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)(.+?)\s+(\d+(?:\.\d+)?[wx])").unwrap());
 /// `\.(jpg|jpeg|png|webp|gif)(\?.*)?$` -- an image extension anywhere an attribute might hide one.
 static IMAGE_EXT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\.(jpg|jpeg|png|webp|gif)(\?.*)?$").unwrap());
@@ -904,35 +902,11 @@ fn process_source_element(element: &NodeRef<'_>) -> String {
     html
 }
 
-/// `extractFirstUrlFromSrcset` (lines 891-928).
-///
-/// Parses by descriptor rather than splitting on commas, because CDN URLs contain commas.
+/// Returns the first valid candidate that is not an inline SVG placeholder.
 fn extract_first_url_from_srcset(srcset: &str) -> Option<String> {
-    let trimmed = js_trim(srcset);
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let mut first_entry = true;
-    for m in SRCSET_ENTRY.captures_iter(trimmed) {
-        let mut url = js_trim(m.get(1).unwrap().as_str()).to_string();
-        if !first_entry {
-            url = url
-                .strip_prefix(',')
-                .map(|rest| js_trim(rest).to_string())
-                .unwrap_or(url);
-        }
-        first_entry = false;
-
-        if url.is_empty() || is_svg_data_url(&url) {
-            continue;
-        }
-        return Some(url);
-    }
-
-    // A single entry with no descriptor at all: everything up to the first space.
-    let first = trimmed.split_whitespace().next()?;
-    (!is_svg_data_url(first)).then(|| first.to_string())
+    srcset_candidates(srcset)
+        .map(|candidate| candidate.url)
+        .find(|url| !is_svg_data_url(url))
 }
 
 /// `selectBestSource` (lines 934-1003).

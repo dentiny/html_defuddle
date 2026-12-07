@@ -322,8 +322,8 @@ fn precedes(order: &HashMap<NodeId, usize>, a: &NodeRef<'_>, b: &NodeRef<'_>) ->
 
 /// The three fields of a URL this pass reads: scheme, host, path.
 ///
-/// A deliberate subset of the WHATWG parser, because the crate has no `url` dependency and
-/// nothing here looks at query, fragment, port, credentials or percent-encoding. Known gaps,
+/// The existing comparison rules ignore query, fragment, port, credentials and percent-encoding.
+/// Keep their URL parsing independent of the document's URL rewriting. Known gaps,
 /// all of them reachable only from markup that would fail the surrounding heuristics anyway:
 /// no IDNA, no percent-encoding normalisation, no default-port handling, a leading `//` in a
 /// path is collapsed to `/`, and a special-scheme URL written without an authority

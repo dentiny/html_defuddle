@@ -10,8 +10,10 @@ publish = false
 dom_query = "0.29.0"
 mathema = { git = "https://github.com/DevExzh/mathema.git", rev = "5132cd242c5723553108e6f4d00e55664ac0bfd4", default-features = false }
 memchr = "2.8.3"
+parse-srcset = "0.1.1"
 regex = "1.13.1"
 serde_json = "1.0.151"
+url = "2.5.9"
 
 [profile.release]
 lto = true
