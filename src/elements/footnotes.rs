@@ -26,10 +26,12 @@
 //!   JavaScript's `\d` is ASCII-only while Rust's is every Unicode decimal digit, so all the
 //!   ported patterns spell it `[0-9]`.
 
+use crate::dom::{select_all_optional as qsa, select_first_optional as qs};
+use crate::text::{escape_attr, escape_text, is_js_whitespace, js_trim};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
-use dom_query::{Matcher, NodeRef, Selection};
+use dom_query::{Matcher, NodeRef};
 use regex::Regex;
 
 use crate::constants::BLOCK_LEVEL_ELEMENTS;
@@ -55,40 +57,13 @@ const JS_WS_INNER: &str = concat!(
 /// [`JS_WS_INNER`] as a complete character class, for interpolation into ported patterns.
 static JS_WS: LazyLock<String> = LazyLock::new(|| format!("[{}]", JS_WS_INNER));
 
-/// True for a character `String.prototype.trim` would strip.
-fn is_js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\u{9}'
-            | '\u{a}'
-            | '\u{b}'
-            | '\u{c}'
-            | '\u{d}'
-            | '\u{20}'
-            | '\u{a0}'
-            | '\u{feff}'
-            | '\u{1680}'
-            | '\u{2000}'
-            ..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-    )
-}
-
-/// `String.prototype.trim`, which is not `str::trim`.
-///
-/// Rust trims U+0085 (NEL) and leaves U+FEFF; JavaScript does the opposite. The detectors here
-/// compare a trimmed marker against `String(n)` for exact equality, so the difference decides
-/// whether a paragraph is recognised as a footnote at all.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_space)
-}
-
 /// `parseInt(s, 10)`, returning `None` for JavaScript's `NaN`.
 ///
 /// Leading whitespace and an optional sign are skipped, digits are consumed greedily, and
 /// trailing junk is ignored -- `parseInt("3 items")` is 3. Callers that need exactness re-check
 /// with `String(n) === s`, exactly as upstream does.
 fn js_parse_int(s: &str) -> Option<i64> {
-    let s = s.trim_start_matches(is_js_space);
+    let s = s.trim_start_matches(is_js_whitespace);
     let (negative, rest) = match s.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
@@ -99,18 +74,6 @@ fn js_parse_int(s: &str) -> Option<i64> {
     }
     let value: i64 = digits.parse().ok()?;
     Some(if negative { -value } else { value })
-}
-
-/// Escape text for re-insertion as parsed markup.
-fn escape_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// Escape a value for use inside a double-quoted attribute in a parsed fragment.
-fn escape_attr(value: &str) -> String {
-    escape_text(value).replace('"', "&quot;")
 }
 
 /// Escape a value for use inside a double-quoted CSS attribute selector.
@@ -263,31 +226,9 @@ sel!(ID_STARTS_FNREF_COLON, r#"[id^="fnref:"]"#);
 sel!(FOOTNOTES_CONTAINER, "#footnotes");
 sel!(A_ID_FOOTNOTEREF, r#"a[id^="footnoteref-"]"#);
 
-/// Every descendant of `root` matching `matcher`, in document order -- `querySelectorAll`.
-///
-/// Eagerly collected, which is what upstream relies on: `querySelectorAll` returns a static
-/// NodeList and several of these loops remove nodes as they go.
-fn qsa<'a>(root: &NodeRef<'a>, matcher: &Option<Matcher>) -> Vec<NodeRef<'a>> {
-    match matcher.as_ref() {
-        Some(m) => Selection::from(*root).select_matcher(m).nodes().to_vec(),
-        None => Vec::new(),
-    }
-}
-
 /// [`qsa`] for an [`IndexedList`].
 fn qsa_list<'a>(root: &NodeRef<'a>, list: &Option<IndexedList>) -> Vec<NodeRef<'a>> {
     list.as_ref().map_or_else(Vec::new, |l| l.select(root))
-}
-
-/// The first descendant of `root` matching `matcher` -- `querySelector`.
-fn qs<'a>(root: &NodeRef<'a>, matcher: &Option<Matcher>) -> Option<NodeRef<'a>> {
-    matcher.as_ref().and_then(|m| {
-        Selection::from(*root)
-            .select_single_matcher(m)
-            .nodes()
-            .first()
-            .copied()
-    })
 }
 
 /// `Element.matches`, false when the selector did not compile or the node is not an element.
@@ -1815,117 +1756,100 @@ impl<'a> FootnoteHandler<'a> {
 
     // -- sidenote collectors ---------------------------------------------------------------------
 
+    /// Register a definition before creating its first reference, even if that creation fails.
+    fn register_inline_note(
+        &self,
+        notes: &mut Footnotes<'a>,
+        number: u64,
+        content: NodeRef<'a>,
+        original_id: Option<String>,
+    ) -> Option<NodeRef<'a>> {
+        let number_text = number.to_string();
+        let ref_id = format!("fnref:{number}");
+        notes.insert(
+            number,
+            FootnoteData {
+                content,
+                original_id: original_id.unwrap_or_else(|| number_text.clone()),
+                refs: vec![ref_id.clone()],
+            },
+        );
+        self.create_footnote_reference(&number_text, &ref_id)
+    }
+
     /// Tufte-style and inline sidenotes embedded in text.
     fn collect_inline_sidenotes(&mut self, element: &NodeRef<'a>) -> Footnotes<'a> {
-        let mut footnotes: Footnotes<'a> = BTreeMap::new();
         let containers = qsa(element, &SIDENOTE_CONTAINERS);
-
         if containers.is_empty() {
-            // Org Mode CSS sidenotes: label.footref + input.footref-toggle + span.sidenote
-            let footrefs = qsa(element, &LABEL_FOOTREF);
-            if !footrefs.is_empty() {
-                let mut footnote_count: u64 = 1;
-                for label in footrefs {
-                    // Find the sidenote that follows this label (possibly with input in between).
-                    // `tagName === 'INPUT'` upstream is uppercase; `dom_query` node names are
-                    // lowercase, and comparing to "INPUT" here would silently match nothing.
-                    let mut sibling = label.next_element_sibling();
-                    if sibling
-                        .is_some_and(|s| tag_name(&s) == "input" && s.has_class("footref-toggle"))
-                    {
-                        sibling = sibling.and_then(|s| s.next_element_sibling());
-                    }
-                    let Some(sidenote) = sibling else { continue };
-                    if tag_name(&sidenote) != "span" || !sidenote.has_class("sidenote") {
-                        continue;
-                    }
-
-                    let Some(content) = self.clone_deep(&sidenote) else {
-                        continue;
-                    };
-                    // Remove the leading sup number from the sidenote content.
-                    if let Some(leading_sup) = qs(&content, &SUP) {
-                        if content
-                            .first_child()
-                            .is_some_and(|f| f.id == leading_sup.id)
-                        {
-                            leading_sup.remove_from_parent();
-                        }
-                    }
-
-                    footnotes.insert(
-                        footnote_count,
-                        FootnoteData {
-                            content,
-                            original_id: footnote_count.to_string(),
-                            refs: vec![format!("fnref:{footnote_count}")],
-                        },
-                    );
-
-                    // Replace label + input + sidenote with a footnote reference.
-                    let Some(reference) = self.create_footnote_reference(
-                        &footnote_count.to_string(),
-                        &format!("fnref:{footnote_count}"),
-                    ) else {
-                        continue;
-                    };
-                    if let Some(input_el) = label.next_element_sibling() {
-                        if tag_name(&input_el) == "input" && input_el.has_class("footref-toggle") {
-                            input_el.remove_from_parent();
-                        }
-                    }
-                    sidenote.remove_from_parent();
-                    replace_with_node(&label, &reference);
-
-                    footnote_count += 1;
-                }
-
-                // Remove the footer that duplicates these sidenotes (Org Mode footdef list).
-                for footer in qsa(element, &FOOTER) {
-                    if qs(&footer, &FOOTDEF).is_some() {
-                        footer.remove_from_parent();
-                    }
-                }
-
-                return footnotes;
+            return self.collect_org_sidenotes(element);
+        }
+        let mut notes = BTreeMap::new();
+        let mut number = 1;
+        for container in containers {
+            let Some(content) = qs(&container, &SIDENOTE_CONTENT).and_then(|n| self.clone_deep(&n))
+            else {
+                continue;
+            };
+            if let Some(reference) = self.register_inline_note(&mut notes, number, content, None) {
+                replace_with_node(&container, &reference);
             }
+            number += 1;
+        }
+        notes
+    }
 
-            // Remove standalone sidenotes that duplicate the formal footnote list.
+    /// Org Mode emits a label, an optional toggle, and an inline definition.
+    fn collect_org_sidenotes(&self, element: &NodeRef<'a>) -> Footnotes<'a> {
+        let mut notes = BTreeMap::new();
+        let labels = qsa(element, &LABEL_FOOTREF);
+        if labels.is_empty() {
             for sidenote in qsa(element, &SPAN_SIDENOTE) {
                 sidenote.remove_from_parent();
             }
-            return footnotes;
+            return notes;
         }
 
-        let mut footnote_count: u64 = 1;
-        for container in containers {
-            let Some(content) = qs(&container, &SIDENOTE_CONTENT) else {
+        let mut number = 1;
+        for label in labels {
+            let sibling = label.next_element_sibling();
+            let toggle =
+                sibling.filter(|n| tag_name(n) == "input" && n.has_class("footref-toggle"));
+            let sidenote = match toggle {
+                Some(input) => input.next_element_sibling(),
+                None => sibling,
+            };
+            let Some(sidenote) =
+                sidenote.filter(|n| tag_name(n) == "span" && n.has_class("sidenote"))
+            else {
                 continue;
             };
-            let Some(clone) = self.clone_deep(&content) else {
+            let Some(content) = self.clone_deep(&sidenote) else {
                 continue;
             };
-
-            footnotes.insert(
-                footnote_count,
-                FootnoteData {
-                    content: clone,
-                    original_id: footnote_count.to_string(),
-                    refs: vec![format!("fnref:{footnote_count}")],
-                },
-            );
-
-            if let Some(reference) = self.create_footnote_reference(
-                &footnote_count.to_string(),
-                &format!("fnref:{footnote_count}"),
-            ) {
-                replace_with_node(&container, &reference);
+            if let Some(sup) = qs(&content, &SUP)
+                .filter(|sup| content.first_child().is_some_and(|n| n.id == sup.id))
+            {
+                sup.remove_from_parent();
             }
 
-            footnote_count += 1;
+            let Some(reference) = self.register_inline_note(&mut notes, number, content, None)
+            else {
+                continue;
+            };
+            if let Some(input) = toggle {
+                input.remove_from_parent();
+            }
+            sidenote.remove_from_parent();
+            replace_with_node(&label, &reference);
+            number += 1;
         }
 
-        footnotes
+        for footer in qsa(element, &FOOTER) {
+            if qs(&footer, &FOOTDEF).is_some() {
+                footer.remove_from_parent();
+            }
+        }
+        notes
     }
 
     /// Sidenotes rendered in a separate column/container.
@@ -2105,18 +2029,12 @@ impl<'a> FootnoteHandler<'a> {
             transfer_content(&aside, &content_div);
             aside.remove_from_parent();
 
-            let footnote_number = footnote_count.to_string();
-            let ref_id = format!("fnref:{footnote_number}");
-            footnotes.insert(
+            if let Some(node) = self.register_inline_note(
+                &mut footnotes,
                 footnote_count,
-                FootnoteData {
-                    content: content_div,
-                    original_id: def_id.to_lowercase(),
-                    refs: vec![ref_id.clone()],
-                },
-            );
-
-            if let Some(node) = self.create_footnote_reference(&footnote_number, &ref_id) {
+                content_div,
+                Some(def_id.to_lowercase()),
+            ) {
                 replace_with_node(&reference, &node);
             }
             footnote_count += 1;

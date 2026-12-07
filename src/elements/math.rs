@@ -22,7 +22,9 @@
 //! * "Clone, mutate the clone, serialize" becomes `to_fragment()` (a real deep copy) plus the
 //!   same mutation; see [`serialize_normalized_mathml`].
 
-use dom_query::{Document, Matcher, NodeId, NodeRef, Selection};
+use crate::dom::{attr_eq, select_all_optional as query_all, select_first_optional as query_first};
+use crate::text::{escape_attr, escape_text, is_js_whitespace, js_trim};
+use dom_query::{Document, Matcher, NodeId, NodeRef};
 use regex::Regex;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -308,13 +310,6 @@ const JS_WS_CLASS: &str = concat!(
     r"\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
 );
 
-/// The same set as [`JS_WS_CLASS`], for [`js_trim`].
-pub(crate) const JS_WS_CHARS: [char; 25] = [
-    '\u{9}', '\u{a}', '\u{b}', '\u{c}', '\u{d}', '\u{20}', '\u{a0}', '\u{1680}', '\u{2000}',
-    '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}',
-    '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}', '\u{feff}',
-];
-
 /// Combined regex for LaTeX delimiters, ordered so longer/greedier delimiters match first:
 /// `$$...$$`, `\[...\]`, `$...$`, `\(...\)`. `(?s).` stands in for upstream's `[\s\S]`.
 static LATEX_DELIM_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -344,51 +339,8 @@ fn nonempty_attr(node: &NodeRef<'_>, name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn attr_eq(node: &NodeRef<'_>, name: &str, value: &str) -> bool {
-    node.attr(name).is_some_and(|v| &*v == value)
-}
-
 fn matches_opt(node: &NodeRef<'_>, matcher: &Option<Matcher>) -> bool {
     matcher.as_ref().is_some_and(|m| node.is_match(m))
-}
-
-/// `root.querySelector(sel)` -- first descendant match in document order, `root` excluded.
-fn query_first<'a>(root: &NodeRef<'a>, matcher: &Option<Matcher>) -> Option<NodeRef<'a>> {
-    let matcher = matcher.as_ref()?;
-    Selection::from(*root)
-        .select_single_matcher(matcher)
-        .nodes()
-        .first()
-        .copied()
-}
-
-/// `root.querySelectorAll(sel)`, materialized so the tree can be mutated afterwards.
-///
-/// `dom_query`'s descendant iterator holds a `RefCell` borrow of the arena for its whole
-/// lifetime, so mutating mid-iteration panics where the browser's live-vs-static NodeList
-/// distinction merely changes what you see. Every call site here matches upstream's *static*
-/// `querySelectorAll`, so collecting first is the same semantics, not a workaround.
-fn query_all<'a>(root: &NodeRef<'a>, matcher: &Option<Matcher>) -> Vec<NodeRef<'a>> {
-    match matcher.as_ref() {
-        Some(m) => Selection::from(*root).select_matcher(m).nodes().to_vec(),
-        None => Vec::new(),
-    }
-}
-
-/// `String.prototype.trim()`, which is *not* `str::trim()`; see [`JS_WS_CLASS`].
-pub(crate) fn js_trim(s: &str) -> &str {
-    s.trim_matches(|c| JS_WS_CHARS.contains(&c))
-}
-
-/// Upstream's `escapeHtml`, in its order (`&` first, or the later escapes get double-escaped).
-fn escape_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn escape_attr(s: &str) -> String {
-    escape_text(s).replace('"', "&quot;")
 }
 
 /// `decodeURIComponent`, returning `None` where it would throw.
@@ -1864,7 +1816,7 @@ fn strip_tex_delimiters(tex: &str) -> Option<(&str, bool)> {
 /// price, not the TeX LaTeX2HTML writes, when nothing but its delimiters says formula.
 fn spaced_inside_dollars(alt: &str) -> bool {
     let width = if alt.starts_with("$$") { 2 } else { 1 };
-    let is_space = |c: Option<char>| c.is_some_and(|c| JS_WS_CHARS.contains(&c));
+    let is_space = |c: Option<char>| c.is_some_and(is_js_whitespace);
     alt.starts_with('$')
         && alt.len() > 2 * width
         && (is_space(alt[width..].chars().next())

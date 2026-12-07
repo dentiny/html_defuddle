@@ -5,6 +5,7 @@
 //! between the two tags. Flattened, that reads "T HE REST"; merging the pair into a single text
 //! node restores "THE REST".
 
+use crate::text::escape_text;
 use dom_query::{Matcher, NodeRef, Selection};
 use std::sync::LazyLock;
 
@@ -78,15 +79,6 @@ pub fn standardize_drop_caps(element: &NodeRef<'_>) -> usize {
         normalize(element);
     }
     count
-}
-
-/// HTML-escape text destined for the fragment parser.
-///
-/// `&` first, or the ampersands introduced by the later replacements would be escaped twice.
-fn escape_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 /// `Node.normalize()` over `element`'s subtree: merge adjacent text nodes, drop empty ones.

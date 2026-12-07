@@ -32,6 +32,7 @@
 //! debug channel, so [`remove_low_scoring`] returns the number of elements removed instead, as
 //! `removals::hidden` does.
 
+use crate::text::{is_js_whitespace, js_trim, utf16_len};
 #[cfg(test)]
 use dom_query::NodeId;
 use dom_query::{Matcher, NodeRef, Selection};
@@ -238,41 +239,6 @@ static CONTENT_STRUCTURE: LazyLock<Matcher> =
     LazyLock::new(|| fixed("pre, table, figure, picture"));
 static BLOCK: LazyLock<Matcher> = LazyLock::new(|| fixed(&BLOCK_ELEMENTS.join(",")));
 
-/// Characters `String.prototype.trim` strips: WhiteSpace + LineTerminator, per ECMA-262.
-///
-/// Differs from Rust's `char::is_whitespace` in both directions -- U+FEFF is here and is not
-/// Unicode whitespace, U+0085 is Unicode whitespace and is not here.
-const JS_WHITESPACE: &[char] = &[
-    '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}',
-    '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}',
-    '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}', '\u{feff}',
-];
-
-/// JavaScript's `String.prototype.trim`.
-///
-/// `str::trim` is not a substitute: upstream compares a heading's trimmed text against its
-/// parent's, and a stray U+0085 (which Rust trims and JavaScript does not) flips that comparison
-/// and with it whether the element is protected as a heading wrapper.
-///
-/// # Arguments
-///
-/// * `s` - The string to trim.
-///
-/// # Returns
-///
-/// `s` without leading and trailing JavaScript whitespace.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(|c| JS_WHITESPACE.contains(&c))
-}
-
-/// JavaScript's `String.prototype.length`: UTF-16 code units.
-///
-/// Only ever used as a ratio of two lengths, but the two can disagree: an emoji in link text
-/// counts 2 here, 1 as a `char`, and 4 as bytes.
-fn utf16_len(s: &str) -> usize {
-    s.chars().map(char::len_utf16).sum()
-}
-
 /// JavaScript's `words || 1`, guarding the density divisions against a wordless element.
 fn or_one(n: usize) -> f64 {
     if n == 0 {
@@ -311,7 +277,7 @@ fn id_lower(element: &NodeRef<'_>) -> String {
 /// `f64` rather than an integer keeps `width="99999999999999999999"` behaving as it does in
 /// JavaScript instead of failing to parse.
 fn parse_int(s: &str) -> Option<f64> {
-    let trimmed = s.trim_start_matches(|c| JS_WHITESPACE.contains(&c));
+    let trimmed = s.trim_start_matches(is_js_whitespace);
     let (negative, rest) = match trimmed.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),

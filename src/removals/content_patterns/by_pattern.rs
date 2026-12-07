@@ -25,7 +25,11 @@
 //! The `debug`/`debugRemovals` parameters are dropped: every use is a `debugRemovals.push(...)`
 //! guarded by `debug`, which is pure instrumentation and changes no removal.
 
-use dom_query::{Matcher, NodeId, NodeRef, Selection};
+use crate::dom::{
+    has_descendant, parent_element, select_all as query_all, select_first as query_first,
+};
+use crate::text::{js_trim, normalize_text, utf16_len, utf16_prefix};
+use dom_query::{Matcher, NodeId, NodeRef};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -150,35 +154,6 @@ static INDEX_FILE: LazyLock<Regex> =
 // JavaScript string semantics
 // ---------------------------------------------------------------------------------------------
 
-/// JavaScript's `\s` / `String.prototype.trim` whitespace set.
-///
-/// U+FEFF is whitespace in JavaScript but not Unicode `White_Space`; U+0085 (NEL) is the reverse.
-/// Both turn up in scraped markup, and both change whether a trimmed string compares equal to its
-/// parent's trimmed string -- which is the entire test in `walkUpToWrapper`.
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
-
-/// `String.prototype.trim`: `str::trim` over the JavaScript whitespace set.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
-
-/// Length in UTF-16 code units -- JavaScript's `String.prototype.length`.
-fn utf16_len(s: &str) -> usize {
-    units_in(s.as_bytes())
-}
-
 /// The UTF-16 code units of the characters these bytes start: every byte but a continuation byte
 /// starts a character, and a four-byte character is a surrogate pair. Over the bytes of whole
 /// characters that is their UTF-16 length; it is counted per byte, so any split adds up.
@@ -245,22 +220,6 @@ impl MarkedText {
     }
 }
 
-/// `String.prototype.substring(0, units)` in UTF-16 code units.
-///
-/// Deviates in one unreachable-by-design corner: JavaScript will split a surrogate pair and
-/// return a lone surrogate, which is not a `str`. This stops at the last whole character instead,
-/// so an astral character straddling the cut is dropped rather than halved.
-fn utf16_substring(s: &str, units: usize) -> &str {
-    let mut seen = 0usize;
-    for (byte, ch) in s.char_indices() {
-        if seen + ch.len_utf16() > units {
-            return &s[..byte];
-        }
-        seen += ch.len_utf16();
-    }
-    s
-}
-
 /// `hostname.replace(/^www\./, '')`.
 fn strip_www(host: &str) -> String {
     host.strip_prefix("www.").unwrap_or(host).to_string()
@@ -270,17 +229,23 @@ fn strip_www(host: &str) -> String {
 // DOM conveniences
 // ---------------------------------------------------------------------------------------------
 
-/// `element.querySelectorAll(sel)` as a snapshot.
-///
-/// Collecting is not an optimisation but a requirement: `Selection` holds a borrow of the arena,
-/// and every caller here mutates the tree while walking the result.
-fn query_all<'a>(root: &NodeRef<'a>, m: &Matcher) -> Vec<NodeRef<'a>> {
-    Selection::from(*root).select_matcher(m).nodes().to_vec()
-}
-
 /// `query_all(root, tags.join(", "))`: the elements below `root` with these local names, in
 /// document order. A type selector matches exactly the elements of its local name, in any
 /// namespace, so this need not run the selector engine on every element of the walk.
+fn attached(nodes: Vec<NodeRef<'_>>) -> impl Iterator<Item = NodeRef<'_>> {
+    nodes.into_iter().filter(|node| node.parent().is_some())
+}
+
+fn single_child_wrapper<'a>(mut node: NodeRef<'a>, root: &NodeRef<'a>) -> NodeRef<'a> {
+    while let Some(parent) = parent_element(&node) {
+        if parent.id == root.id || parent.element_children().len() != 1 {
+            break;
+        }
+        node = parent;
+    }
+    node
+}
+
 fn query_tags<'a>(root: &NodeRef<'a>, tags: &[&str]) -> Vec<NodeRef<'a>> {
     query_where(root, |_, local| tags.contains(&local))
 }
@@ -305,25 +270,6 @@ fn query_where<'a>(
 /// `query_all(root, "a[href]")`: an anchor is the only element it can match.
 fn query_links<'a>(root: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
     query_where(root, |node, local| local == "a" && node.is_match(&A_HREF))
-}
-
-/// `element.querySelector(sel)`.
-fn query_first<'a>(root: &NodeRef<'a>, m: &Matcher) -> Option<NodeRef<'a>> {
-    Selection::from(*root)
-        .select_single_matcher(m)
-        .nodes()
-        .first()
-        .copied()
-}
-
-/// `!!element.querySelector(sel)`.
-fn has_descendant(root: &NodeRef<'_>, m: &Matcher) -> bool {
-    !Selection::from(*root).select_single_matcher(m).is_empty()
-}
-
-/// `element.parentElement` -- `parent()` can also yield the document or a fragment root.
-fn parent_element<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
-    node.parent().filter(|p| p.is_element())
 }
 
 /// `element.lastElementChild`.
@@ -571,13 +517,7 @@ pub fn remove_by_content_pattern_with(
     // --- 1. Breadcrumb list as the first list in the body ------------------------------------
     if let Some(first_list) = query_first(main, &LISTS) {
         if is_breadcrumb_list(&first_list) {
-            let mut target = first_list;
-            while let Some(parent) = parent_element(&target) {
-                if parent.id == main.id || parent.element_children().len() != 1 {
-                    break;
-                }
-                target = parent;
-            }
+            let target = single_child_wrapper(first_list, main);
             target.remove_from_parent();
         }
     }
@@ -587,10 +527,7 @@ pub fn remove_by_content_pattern_with(
     // <h1>, block children, short text.
     if let Some(first_h1) = query_first(main, &H1) {
         let order = document_order(main);
-        for link in query_links(main) {
-            if link.parent().is_none() {
-                continue;
-            }
+        for link in attached(query_links(main)) {
             if !precedes(&order, &link, &first_h1) {
                 continue;
             }
@@ -615,10 +552,7 @@ pub fn remove_by_content_pattern_with(
     remove_hero_header(main, content_start.as_ref());
 
     // --- 4. "Listen to this article" players --------------------------------------------------
-    for media in query_tags(main, AUDIO_VIDEO_TAGS) {
-        if media.parent().is_none() {
-            continue;
-        }
+    for media in attached(query_tags(main, AUDIO_VIDEO_TAGS)) {
         // `!media.getAttribute('src')` is falsy for `src=""` as well as for a missing attribute.
         let has_src = media.attr("src").is_some_and(|s| !s.is_empty());
         if !has_src && !has_descendant(&media, &SOURCE) {
@@ -656,17 +590,14 @@ pub fn remove_by_content_pattern_with(
 
     // --- 5. Table of contents -----------------------------------------------------------------
     // Lists of same-page anchor links near the top: navigation that duplicates heading text.
-    for list in query_tags(main, LISTS_TAGS) {
-        if list.parent().is_none() {
-            continue;
-        }
+    for list in attached(query_tags(main, LISTS_TAGS)) {
         if closest_match(&list, &FOOTNOTES).is_some() {
             continue;
         }
 
         // Must be near the top of content -- checked before enumerating links.
         let list_text = trimmed_text(&list);
-        let list_pos = content_text.index_of(utf16_substring(&list_text, 60));
+        let list_pos = content_text.index_of(utf16_prefix(&list_text, 60));
         if list_pos < 0 || list_pos as f64 > content_len as f64 * 0.3 {
             continue;
         }
@@ -699,13 +630,7 @@ pub fn remove_by_content_pattern_with(
             continue;
         }
 
-        let mut target = list;
-        while let Some(parent) = parent_element(&target) {
-            if parent.id == main.id || parent.element_children().len() != 1 {
-                break;
-            }
-            target = parent;
-        }
+        let target = single_child_wrapper(list, main);
 
         // An adjacent preceding heading that only labels the ToC goes with it.
         if let Some(prev_el) = target.prev_element_sibling() {
@@ -740,10 +665,7 @@ pub fn remove_by_content_pattern_with(
     let mut byline_found = false;
     let mut author_date_found = false;
 
-    for el in query_tags(main, CANDIDATES_TAGS) {
-        if el.parent().is_none() {
-            continue;
-        }
+    for el in attached(query_tags(main, CANDIDATES_TAGS)) {
         // Every check below targets short metadata; skip anything clearly too long.
         let Some((text, words)) = trimmed_text_within(&el, 15, true) else {
             continue;
@@ -918,11 +840,7 @@ pub fn remove_by_content_pattern_with(
     // --- 7. Boundary <time> elements ----------------------------------------------------------
     // A <time> in its own paragraph at the start or end of content is a publish date; a <time>
     // inline within prose is content and must survive (upstream issue #136).
-    for time in query_tags(main, TIME_TAGS) {
-        if time.parent().is_none() {
-            continue;
-        }
-
+    for time in attached(query_tags(main, TIME_TAGS)) {
         // Walk up through inline formatting wrappers only, stopping at block elements so a
         // container with other content is never taken.
         let mut target = time;
@@ -965,10 +883,7 @@ pub fn remove_by_content_pattern_with(
     // --- 8. Blog metadata lists near the content boundaries -----------------------------------
     // Short <ul>/<ol>/<dl> where every item is a brief label+value pair with no prose. <dl> is
     // included because Next.js/Tailwind templates use it for author blocks.
-    for list in query_tags(main, LISTS_AND_DL_TAGS) {
-        if list.parent().is_none() {
-            continue;
-        }
+    for list in attached(query_tags(main, LISTS_AND_DL_TAGS)) {
         if closest_match(&list, &FOOTNOTES).is_some() {
             continue;
         }
@@ -1066,10 +981,7 @@ pub fn remove_by_content_pattern_with(
         let mut parent_texts: HashMap<NodeId, Option<String>> = HashMap::new();
         let mut blank_parents: HashSet<NodeId> = HashSet::new();
 
-        for el in short_elements {
-            if el.parent().is_none() {
-                continue;
-            }
+        for el in attached(short_elements) {
             let Some((text, _)) = trimmed_text_within(&el, SHORT_WORDS, true) else {
                 continue;
             };
@@ -1152,10 +1064,7 @@ pub fn remove_by_content_pattern_with(
     // product roundups). Only removed when nothing meaningful follows.
     if !page_host.is_empty() {
         let base = parsed_page_url.as_ref().expect("page_host implies a parse");
-        for heading in query_tags(main, H2_TO_H6_TAGS) {
-            if heading.parent().is_none() {
-                continue;
-            }
+        for heading in attached(query_tags(main, H2_TO_H6_TAGS)) {
             let Some(list) = heading.next_element_sibling() else {
                 continue;
             };
@@ -1354,10 +1263,7 @@ pub fn remove_by_content_pattern_with(
 
     // --- 13. Boilerplate sentences and trailing non-content -----------------------------------
     let full_text = MarkedText::new(main.text().to_string());
-    for el in query_tags(main, BOILERPLATE_HOSTS_TAGS) {
-        if el.parent().is_none() {
-            continue;
-        }
+    for el in attached(query_tags(main, BOILERPLATE_HOSTS_TAGS)) {
         if closest_match(&el, &PRE_OR_CODE).is_some() {
             continue;
         }
@@ -1405,10 +1311,7 @@ pub fn remove_by_content_pattern_with(
     }
 
     // --- 14. "Related posts" / "Read next" / "About the Author" sections, by heading text ------
-    for heading in query_tags(main, H2_TO_H6_TAGS) {
-        if heading.parent().is_none() {
-            continue;
-        }
+    for heading in attached(query_tags(main, H2_TO_H6_TAGS)) {
         let heading_text = trimmed_text(&heading);
         let is_cta = CTA_HEADING_PATTERN.is_match(&heading_text);
         if !is_cta && !RELATED_HEADING_PATTERN.is_match(&heading_text) {
@@ -1447,10 +1350,7 @@ pub fn remove_by_content_pattern_with(
     }
 
     // --- 15. Orphaned "For more on ..." intro paragraphs --------------------------------------
-    for el in query_tags(main, P_TAGS) {
-        if el.parent().is_none() {
-            continue;
-        }
+    for el in attached(query_tags(main, P_TAGS)) {
         let text = trimmed_text(&el);
         if !RELATED_INTRO_PATTERN.is_match(&text) {
             continue;
@@ -1468,10 +1368,7 @@ pub fn remove_by_content_pattern_with(
     // The heading may have been removed by removeLowScoring before this step runs, so the grid is
     // matched on structure: children that are predominantly image-bearing cards.
     let content_word_count = count_words(&content_text.text);
-    for el in query_tags(main, DIV_UL_OL_TAGS) {
-        if el.parent().is_none() {
-            continue;
-        }
+    for el in attached(query_tags(main, DIV_UL_OL_TAGS)) {
         let children = el.element_children();
         if children.len() < 2 {
             continue;
@@ -1500,7 +1397,7 @@ pub fn remove_by_content_pattern_with(
         // every one link elsewhere -- which separates related-post grids from caption-less
         // article galleries.
         let first_child_text = trimmed_text(&children[0]);
-        let first_text = utf16_substring(&first_child_text, 30);
+        let first_text = utf16_prefix(&first_child_text, 30);
         let follows_content = if utf16_len(first_text) >= 5 {
             content_text.index_of(first_text) >= 500
         } else {
@@ -1542,10 +1439,7 @@ pub fn remove_by_content_pattern_with(
     // --- 17. Newsletter signup sections -------------------------------------------------------
     // Signup forms whose class names are hashed (Chakra UI and friends), after the <form> itself
     // has gone to selector removal.
-    for el in query_tags(main, DIV_SECTION_ASIDE_TAGS) {
-        if el.parent().is_none() {
-            continue;
-        }
+    for el in attached(query_tags(main, DIV_SECTION_ASIDE_TAGS)) {
         if closest_match(&el, &PRE_OR_CODE).is_some() {
             continue;
         }
@@ -1572,10 +1466,7 @@ pub fn remove_by_content_pattern_with(
     }
 
     // --- 18. Newsletter signup lists ----------------------------------------------------------
-    for el in query_tags(main, UL_TAGS) {
-        if el.parent().is_none() {
-            continue;
-        }
+    for el in attached(query_tags(main, UL_TAGS)) {
         if !is_newsletter_element(&el, 30) {
             continue;
         }
@@ -1586,10 +1477,7 @@ pub fn remove_by_content_pattern_with(
     // --- 19. Author/contact blocks near the end -----------------------------------------------
     // "Written by" or "Contact" alongside names, emails and phone numbers -- news and university
     // sites.
-    for el in query_tags(main, DIV_SECTION_TAGS) {
-        if el.parent().is_none() {
-            continue;
-        }
+    for el in attached(query_tags(main, DIV_SECTION_TAGS)) {
         let Some((text, words)) = trimmed_text_within(&el, 40, true) else {
             continue;
         };
@@ -1597,7 +1485,7 @@ pub fn remove_by_content_pattern_with(
             continue;
         }
 
-        let pos = content_text.index_of(utf16_substring(&text, 60));
+        let pos = content_text.index_of(utf16_prefix(&text, 60));
         if pos < 0 {
             continue;
         }
@@ -1627,10 +1515,7 @@ pub fn remove_by_content_pattern_with(
     // --- 20. Author/share metadata widgets ----------------------------------------------------
     // Short containers labelled "Author", "Share", "Written by" -- Tailwind/Next.js templates.
     // Images are excluded from the content check because author avatars are common.
-    for el in query_tags(main, P_SPAN_DIV_TAGS) {
-        if el.parent().is_none() {
-            continue;
-        }
+    for el in attached(query_tags(main, P_SPAN_DIV_TAGS)) {
         if !SHARE_AUTHOR_LABEL.is_match(&trimmed_text(&el)) {
             continue;
         }
@@ -1657,10 +1542,7 @@ pub fn remove_by_content_pattern_with(
 
     // --- 21. Social engagement counters -------------------------------------------------------
     // Block elements near the end of content, and bare <a> elements (no href) anywhere.
-    for el in query_tags(main, A_P_DIV_SPAN_TAGS) {
-        if el.parent().is_none() {
-            continue;
-        }
+    for el in attached(query_tags(main, A_P_DIV_SPAN_TAGS)) {
         let text = trimmed_text(&el);
         if !SOCIAL_COUNTER_PATTERN.is_match(&text) {
             continue;
@@ -1682,10 +1564,7 @@ pub fn remove_by_content_pattern_with(
 
     // --- 22. Trailing tag/category link blocks ------------------------------------------------
     // Short link-only blocks near the end: tag clouds appended after the article body.
-    for el in query_tags(main, DIV_TAGS) {
-        if el.parent().is_none() {
-            continue;
-        }
+    for el in attached(query_tags(main, DIV_TAGS)) {
         let Some((text, words)) = trimmed_text_within(&el, 10, true) else {
             continue;
         };
@@ -1719,37 +1598,6 @@ pub fn remove_by_content_pattern_with(
 
         el.remove_from_parent();
     }
-}
-
-/// `normalizeText` from `utils.ts`: fold smart punctuation, collapse whitespace, lowercase.
-///
-/// Duplicated from `standardize/headings.rs`, which carries the same note: `utils.ts` has no
-/// module of its own yet. Hoist both into the shared module when it lands rather than leaving
-/// three copies to drift.
-fn normalize_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_whitespace = false;
-
-    for ch in text.chars() {
-        if is_js_whitespace(ch) {
-            if !in_whitespace {
-                out.push(' ');
-                in_whitespace = true;
-            }
-            continue;
-        }
-        in_whitespace = false;
-
-        match ch {
-            '\u{2018}'..='\u{201b}' => out.push('\''),
-            '\u{2012}'..='\u{2015}' => out.push('-'),
-            '\u{201c}'..='\u{201f}' => out.push('"'),
-            '\u{2026}' => out.push_str("..."),
-            _ => out.push(ch),
-        }
-    }
-
-    js_trim(&out).to_lowercase()
 }
 
 #[cfg(test)]
@@ -1831,12 +1679,14 @@ mod tests {
     }
 
     #[test]
-    fn both_trims_strip_the_same_characters() {
+    fn js_trim_matches_the_ecmascript_whitespace_set() {
         for c in (0..=0x10ffff).filter_map(char::from_u32) {
             let s = format!("{c}x{c}");
             assert_eq!(
                 js_trim(&s),
-                super::super::helpers::js_trim(&s),
+                s.trim_matches(
+                    |ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}'
+                ),
                 "{:x}",
                 c as u32
             );
@@ -1933,10 +1783,10 @@ mod tests {
 
     #[test]
     fn utf16_substring_never_splits_an_astral_character() {
-        assert_eq!(utf16_substring("abcdef", 3), "abc");
-        assert_eq!(utf16_substring("ab", 30), "ab");
+        assert_eq!(utf16_prefix("abcdef", 3), "abc");
+        assert_eq!(utf16_prefix("ab", 30), "ab");
         // JavaScript would return "a" plus a lone high surrogate; a `str` cannot hold one.
-        assert_eq!(utf16_substring("a🔗b", 2), "a");
+        assert_eq!(utf16_prefix("a🔗b", 2), "a");
     }
 
     #[test]

@@ -4,14 +4,12 @@
 //! Lives under `standardize/` rather than in an `elements/` module because `standardizeContent`
 //! is the only caller of all three.
 
+use crate::text::{escape_text, is_js_whitespace, js_trim};
 use dom_query::{Matcher, NodeId, NodeRef, Selection};
 use std::sync::LazyLock;
 
 use crate::constants::ALLOWED_ATTRIBUTES;
 use crate::dom::{class_name, compile, tag_name};
-use crate::elements::math::JS_WS_CHARS;
-
-use super::headings::js_trim;
 
 static HEADING_ANCHORS: LazyLock<Option<Matcher>> = LazyLock::new(|| {
     compile("h1 a, h2 a, h3 a, h4 a, h5 a, h6 a, a.permalink, a.anchor-link, a.heading-anchor")
@@ -241,8 +239,8 @@ fn text_keeping_formulas(heading: &NodeRef<'_>) -> Option<String> {
             Piece::Text(text) => {
                 let text = match (at == 0, at == last) {
                     (true, true) => js_trim(text),
-                    (true, false) => text.trim_start_matches(JS_WS_CHARS),
-                    (false, true) => text.trim_end_matches(JS_WS_CHARS),
+                    (true, false) => text.trim_start_matches(is_js_whitespace),
+                    (false, true) => text.trim_end_matches(is_js_whitespace),
                     (false, false) => text.as_str(),
                 };
                 markup.push_str(&escape_text(text));
@@ -250,13 +248,6 @@ fn text_keeping_formulas(heading: &NodeRef<'_>) -> Option<String> {
         }
     }
     Some(markup)
-}
-
-/// Text escaped for markup.
-fn escape_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 /// `Map.prototype.set`: update in place if the key is present, otherwise append.

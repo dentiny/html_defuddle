@@ -33,6 +33,7 @@ pub mod wrappers;
 use dom_query::{Matcher, NodeRef, Selection};
 use std::sync::LazyLock;
 
+use crate::dom::select_all_optional as collect;
 use crate::dom::{compile, tag_name, unwrap_element};
 use crate::elements::{code, images, math};
 
@@ -42,18 +43,6 @@ static ANY_LINK: LazyLock<Option<Matcher>> = LazyLock::new(|| compile("a"));
 static FRAGMENT_LINK: LazyLock<Option<Matcher>> = LazyLock::new(|| compile(r##"a[href^="#"]"##));
 static HEADING: LazyLock<Option<Matcher>> = LazyLock::new(|| compile("h1, h2, h3, h4, h5, h6"));
 static OBSOLETE: LazyLock<Option<Matcher>> = LazyLock::new(|| compile("object, embed, applet"));
-
-/// Every node under `element` matching `matcher`, collected before any mutation.
-///
-/// Collect-then-mutate throughout: `dom_query` hands out `NodeRef`s into an arena, and removing
-/// a node while iterating a live selection is the classic way to skip its neighbour. Upstream
-/// does the same thing for the same reason -- its passes are full of `Array.from(...)`.
-fn collect<'a>(element: &NodeRef<'a>, matcher: &Option<Matcher>) -> Vec<NodeRef<'a>> {
-    match matcher.as_ref() {
-        Some(m) => Selection::from(*element).select_matcher(m).nodes().to_vec(),
-        None => Vec::new(),
-    }
-}
 
 /// `unwrapSpecialLinks`, inlined in `standardizeContent` (lines 207-227).
 ///

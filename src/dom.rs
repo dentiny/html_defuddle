@@ -14,7 +14,7 @@
 //!   for a selector that simply matched nothing, so it cannot tell a porting gap from an ordinary
 //!   miss. [`compile`] uses `Matcher::new`, which is the parse step alone.
 
-use dom_query::{Document, Matcher, NodeId, NodeRef};
+use dom_query::{Document, Matcher, NodeId, NodeRef, Selection};
 use regex::Regex;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -401,6 +401,50 @@ pub fn has_responsive_show_class(class_attr: &str) -> bool {
             });
         rest.is_some_and(|r| DISPLAYS.iter().any(|d| r.starts_with(d)))
     })
+}
+
+/// Snapshot descendants in document order so callers can mutate the tree afterwards.
+pub(crate) fn select_all<'a>(root: &NodeRef<'a>, matcher: &Matcher) -> Vec<NodeRef<'a>> {
+    Selection::from(*root)
+        .select_matcher(matcher)
+        .nodes()
+        .to_vec()
+}
+
+pub(crate) fn select_first<'a>(root: &NodeRef<'a>, matcher: &Matcher) -> Option<NodeRef<'a>> {
+    Selection::from(*root)
+        .select_single_matcher(matcher)
+        .nodes()
+        .first()
+        .copied()
+}
+
+pub(crate) fn select_all_optional<'a>(
+    root: &NodeRef<'a>,
+    matcher: &Option<Matcher>,
+) -> Vec<NodeRef<'a>> {
+    matcher
+        .as_ref()
+        .map_or_else(Vec::new, |m| select_all(root, m))
+}
+
+pub(crate) fn select_first_optional<'a>(
+    root: &NodeRef<'a>,
+    matcher: &Option<Matcher>,
+) -> Option<NodeRef<'a>> {
+    select_first(root, matcher.as_ref()?)
+}
+
+pub(crate) fn has_descendant(root: &NodeRef<'_>, matcher: &Matcher) -> bool {
+    select_first(root, matcher).is_some()
+}
+
+pub(crate) fn attr_eq(node: &NodeRef<'_>, name: &str, value: &str) -> bool {
+    node.attr(name).is_some_and(|v| &*v == value)
+}
+
+pub(crate) fn parent_element<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    node.parent().filter(|p| p.is_element())
 }
 
 #[cfg(test)]

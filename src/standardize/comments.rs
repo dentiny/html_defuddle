@@ -6,6 +6,7 @@
 //! subset, because the site extractors that emit the classes are not ported at all. If a
 //! `utils::comments` module ever appears, this belongs in it.
 
+use crate::text::is_js_whitespace;
 use dom_query::NodeRef;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -36,17 +37,6 @@ const SITE_TOKENS: [&str; 11] = [
 static EXTRACTOR_CLASS_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:comments?|posts?|quoted-post|x-article)(?:-[0-9A-Za-z_-]+)?$").unwrap()
 });
-
-/// JavaScript's `\s`, the separator class upstream splits the attribute on.
-///
-/// Not `char::is_whitespace`, which is Unicode `White_Space`: that includes U+0085 (NEL), which
-/// is not a JavaScript `\s`, and excludes U+FEFF, which is one. Neither belongs in a `class`
-/// attribute, but guessing at that is how a transcription stops being one.
-fn is_js_whitespace(c: char) -> bool {
-    matches!(c,
-        '\u{09}'..='\u{0d}' | '\u{20}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
-        | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
-}
 
 /// Reports whether a class token is extractor-authored markup rather than copied off the page.
 ///

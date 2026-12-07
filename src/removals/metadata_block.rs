@@ -10,6 +10,7 @@
 //! reachable from real crawl text, so each class is spelled out below instead of borrowed from
 //! Rust's shorthand.
 
+use crate::text::{js_trim, utf16_len};
 use dom_query::{Matcher, NodeRef, Selection};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -67,24 +68,6 @@ static H1: LazyLock<Matcher> = LazyLock::new(|| compile("h1").expect("`h1` must 
 
 static P_OR_TIME: LazyLock<Matcher> =
     LazyLock::new(|| compile("p, time").expect("`p, time` must parse"));
-
-/// `String.prototype.trim()` semantics, which differ from `str::trim()` at exactly two codepoints.
-///
-/// ECMAScript trims `White_Space` minus U+0085 (NEL, which `str::trim` *does* strip) plus U+FEFF
-/// (which `str::trim` does *not*). Both edges shift the length measured against the 300-character
-/// budget below, which is the one place that length decides whether an element is removed, so the
-/// difference is reproduced rather than waved through.
-fn js_trim(text: &str) -> &str {
-    text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-}
-
-/// Length in UTF-16 code units, which is what JavaScript's `String.length` counts.
-///
-/// Not bytes and not codepoints: 150 CJK characters are 450 bytes, and an emoji is one `char` but
-/// two code units. Either substitute would move the 300-character cut-off around.
-fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
-}
 
 /// Removes a date-containing block that is a direct sibling of the `h1`.
 ///

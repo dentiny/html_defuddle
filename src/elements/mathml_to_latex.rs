@@ -51,13 +51,14 @@
 //!   into the element's attribute map; here they are `bool` fields on [`MathNode`], so a
 //!   document that happens to carry an attribute by that name cannot fake one.
 
+use crate::text::utf16_len;
 use dom_query::{Document, NodeRef};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::dom::tag_name;
-use crate::elements::math::{js_trim, JS_WS_CHARS};
+use crate::text::{is_js_whitespace, js_trim};
 
 #[path = "mathml_to_latex_tables.rs"]
 mod tables;
@@ -220,7 +221,7 @@ fn normalize_white_spaces(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_ws = false;
     for c in s.chars() {
-        if JS_WS_CHARS.contains(&c) {
+        if is_js_whitespace(c) {
             if !in_ws {
                 out.push(' ');
                 in_ws = true;
@@ -231,12 +232,6 @@ fn normalize_white_spaces(s: &str) -> String {
         }
     }
     out
-}
-
-/// `String.prototype.length`, i.e. UTF-16 code units -- what the library's one-character tests
-/// measure. An astral glyph is two units there and would be one `char` here.
-fn utf16_len(s: &str) -> usize {
-    s.chars().map(char::len_utf16).sum()
 }
 
 fn lookup(table: &'static [(&'static str, &'static str)], key: &str) -> Option<&'static str> {
@@ -416,7 +411,7 @@ fn split_length(value: &str) -> Option<(&str, &str)> {
     let rest = &value[i..];
     // `\s*` is JavaScript's whitespace class, which is not `char::is_whitespace`; a
     // non-breaking space between the number and its unit really does match there.
-    let unit = rest.trim_start_matches(|c| JS_WS_CHARS.contains(&c));
+    let unit = rest.trim_start_matches(is_js_whitespace);
     if !unit.bytes().all(|b| b.is_ascii_lowercase() || b == b'%') {
         return None;
     }
@@ -1060,7 +1055,7 @@ fn is_equation_alignment(table: &MathNode) -> bool {
         let Some(value) = element.attr("columnalign").filter(|v| !v.is_empty()) else {
             continue;
         };
-        for token in js_trim(value).split(|c| JS_WS_CHARS.contains(&c)) {
+        for token in js_trim(value).split(is_js_whitespace) {
             has_right |= token == "right";
             has_left |= token == "left";
         }

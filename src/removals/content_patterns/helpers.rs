@@ -17,6 +17,11 @@
 //! * **`String.length` counts UTF-16 code units** -- see [`utf16_len`].
 //! * **`compareDocumentPosition` does not exist** -- see [`is_above_content_start`].
 
+use crate::dom::{
+    parent_element, select_all_optional as query_selector_all,
+    select_first_optional as query_selector,
+};
+use crate::text::{is_js_whitespace, js_trim, normalize_text, utf16_len};
 use dom_query::{Matcher, NodeData, NodeRef, Selection};
 use regex::Regex;
 use std::borrow::Cow;
@@ -56,33 +61,6 @@ fn js_regex(pattern: &str) -> Regex {
         .replace(r"\b", "(?-u:\\b)")
         .replace(r"\d", "(?-u:\\d)");
     Regex::new(&ascii).unwrap()
-}
-
-/// JavaScript's whitespace set, as used by `String.prototype.trim` and `\s`.
-///
-/// U+FEFF counts as whitespace in JavaScript but is not Unicode `White_Space`; U+0085 (NEL) is
-/// Unicode `White_Space` but is not JavaScript whitespace. Both appear in scraped markup.
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
-
-/// `String.prototype.trim`: like `str::trim`, but over the JavaScript whitespace set.
-///
-/// Used for every `textContent?.trim()` in the port. The gap that bites is U+0085: `str::trim`
-/// removes it, JavaScript keeps it, so text that is empty to a naive port is a one-word label to
-/// upstream -- and one-word labels get removed.
-pub(crate) fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
 }
 
 #[cfg(test)]
@@ -202,84 +180,9 @@ fn trimmed_words_exceed_streamed(el: &NodeRef<'_>, limit: usize) -> bool {
     false
 }
 
-/// `String.length`: the number of UTF-16 code units, not characters or bytes.
-///
-/// Every `text.length` threshold upstream is a UTF-16 count, so an astral character (emoji, rare
-/// CJK) counts twice. `chars().count()` would let a 21-emoji label through a `length > 40` guard
-/// that upstream fails.
-pub(crate) fn utf16_len(s: &str) -> usize {
-    s.chars().map(char::len_utf16).sum()
-}
-
-/// Canonicalize text for title/heading comparison, porting `normalizeText` from `utils.ts`.
-///
-/// Folds smart quotes, dashes and ellipses to ASCII, collapses whitespace runs to one space,
-/// trims and lowercases. Upstream runs six successive regex replacements; this is one pass, which
-/// is equivalent because no rule's output (`' '`, `'`, `-`, `"`, `.`) is any other rule's input.
-/// The `\s+` collapse subsumes upstream's separate NBSP rule, NBSP being JavaScript whitespace.
-///
-/// (`standardize/headings.rs` carries a private copy of this for the same reason -- `utils.ts` is
-/// not ported as a module. Hoist both into a shared `utils` when one lands.)
-pub(crate) fn normalize_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_whitespace = false;
-
-    for ch in text.chars() {
-        if is_js_whitespace(ch) {
-            if !in_whitespace {
-                out.push(' ');
-                in_whitespace = true;
-            }
-            continue;
-        }
-        in_whitespace = false;
-
-        match ch {
-            '\u{2018}'..='\u{201b}' => out.push('\''),
-            '\u{2012}'..='\u{2015}' => out.push('-'),
-            '\u{201c}'..='\u{201f}' => out.push('"'),
-            '\u{2026}' => out.push_str("..."),
-            _ => out.push(ch),
-        }
-    }
-
-    js_trim(&out).to_lowercase()
-}
-
 // ---------------------------------------------------------------------------------------------
 // DOM conveniences: the three query shapes this module uses, over a possibly-uncompilable matcher
 // ---------------------------------------------------------------------------------------------
-
-/// `Node.parentElement`: the parent, but only when it is an element.
-///
-/// `dom_query`'s `parent()` is `parentNode` -- for a child of the document it returns the
-/// document node itself, where the browser returns `null`. Every `parentElement` walk in this
-/// module terminates on that `null`.
-pub(crate) fn parent_element<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
-    node.parent().filter(|p| p.is_element())
-}
-
-/// `el.querySelectorAll(sel)`: descendants only, in document order.
-///
-/// Takes the `Option` that [`compile`] produces; a selector this engine cannot parse yields no
-/// matches, the same convention `removals::selectors` uses.
-pub(crate) fn query_selector_all<'a>(
-    el: &NodeRef<'a>,
-    matcher: &Option<Matcher>,
-) -> Vec<NodeRef<'a>> {
-    match matcher {
-        Some(m) => Selection::from(*el).select_matcher(m).nodes().to_vec(),
-        None => Vec::new(),
-    }
-}
-
-/// `el.querySelector(sel)`: the first descendant match in document order, never `el` itself.
-pub(crate) fn query_selector<'a>(
-    el: &NodeRef<'a>,
-    matcher: &Option<Matcher>,
-) -> Option<NodeRef<'a>> {
-    query_selector_all(el, matcher).into_iter().next()
-}
 
 /// `!!el.querySelector(sel)` -- the form most of the guards below take.
 pub(crate) fn contains_match(el: &NodeRef<'_>, matcher: &Option<Matcher>) -> bool {

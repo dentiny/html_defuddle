@@ -19,7 +19,8 @@ use serde_json::Value;
 use std::sync::LazyLock;
 
 use crate::dom::{compile, tag_name};
-use crate::metadata::{extract_schema_org_data, js_trim, WS};
+use crate::metadata::{extract_schema_org_data, WS};
+use crate::text::{is_js_whitespace, js_trim};
 
 /// `/\n\s*\n/` with JavaScript's whitespace class, which is not Rust's -- see
 /// [`crate::metadata::WS`].
@@ -151,7 +152,7 @@ pub fn find_element_by_schema_text<'a>(
 fn is_dangerous_url(url: &str, allow_inline_image: bool) -> bool {
     let normalized: String = url
         .chars()
-        .filter(|c| !(c.is_ascii_control() || crate::metadata::is_js_whitespace(*c)))
+        .filter(|c| !(c.is_ascii_control() || is_js_whitespace(*c)))
         .flat_map(char::to_lowercase)
         .collect();
 

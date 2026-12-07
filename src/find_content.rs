@@ -15,6 +15,7 @@
 //! non-browser branch *is* the reference semantics, so this port is complete rather than
 //! degraded. The `width` *attribute* is still honoured, and that is what old table layouts use.
 
+use crate::text::{is_js_whitespace, js_trim, utf16_prefix};
 use dom_query::{Document, Matcher, NodeRef, Selection};
 use regex::Regex;
 use serde_json::Value;
@@ -75,30 +76,6 @@ fn js_parse_int(s: &str) -> Option<f64> {
         return None;
     }
     Some(if negative { -value } else { value })
-}
-
-/// ECMA-262 `StrWhiteSpace`, which is *not* Rust's `char::is_whitespace`.
-///
-/// The difference that bites: U+0085 NEL has the Unicode `White_Space` property, so Rust trims
-/// it, but it is a control character rather than a space separator, so JavaScript does not --
-/// `parseInt("\u{85}500")` is `NaN`. U+FEFF goes the other way: JavaScript trims it, Rust does
-/// not. Using the wrong set here silently turns a junk width attribute into a layout table.
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{9}'      // TAB
-            | '\u{a}'    // LF
-            | '\u{b}'    // VT
-            | '\u{c}'    // FF
-            | '\u{d}'    // CR
-            | '\u{20}'   // SP
-            | '\u{a0}'   // NBSP
-            | '\u{feff}' // ZWNBSP
-            | '\u{2028}' // LS
-            | '\u{2029}' // PS
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-    )
 }
 
 /// True when a row of `table` has 2+ direct `<td>` children and at least one carries a width.
@@ -330,7 +307,7 @@ fn find_element_by_schema_text<'a>(root: &NodeRef<'a>, schema_text: &str) -> Opt
         .next()
         .map(js_trim)
         .unwrap_or_default();
-    let search_phrase = js_trim(js_substring(first_para, 100));
+    let search_phrase = js_trim(utf16_prefix(first_para, 100));
     if search_phrase.is_empty() {
         return None;
     }
@@ -356,27 +333,6 @@ fn find_element_by_schema_text<'a>(root: &NodeRef<'a>, schema_text: &str) -> Opt
     }
 
     best
-}
-
-/// `String.prototype.substring(0, len)`, which counts UTF-16 code units rather than bytes.
-///
-/// A split surrogate pair is not representable in a `&str`, so a character straddling the limit
-/// is dropped rather than halved; upstream would keep its lone high surrogate, which cannot then
-/// match any text on the page either way.
-fn js_substring(s: &str, len: usize) -> &str {
-    let mut units = 0usize;
-    for (offset, ch) in s.char_indices() {
-        units += ch.len_utf16();
-        if units > len {
-            return &s[..offset];
-        }
-    }
-    s
-}
-
-/// `String.prototype.trim()`, which is not `str::trim()` -- see [`is_js_whitespace`].
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
 }
 
 #[cfg(test)]

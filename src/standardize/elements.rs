@@ -18,7 +18,9 @@
 //!   transcription -- the order of operations, which is the part that is easy to get wrong --
 //!   does not wait on them.
 
-use dom_query::{Matcher, NodeRef, Selection};
+use crate::dom::{attr_eq, select_all as select};
+use crate::text::{escape_attr, escape_text};
+use dom_query::{Matcher, NodeRef};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -531,31 +533,6 @@ fn clean_math_html(latex: &str, is_block: bool) -> String {
         escape_attr(latex),
         escape_text(latex)
     )
-}
-
-/// Escape `text` for use as element content in a parsed fragment.
-fn escape_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// Escape `value` for use inside a double-quoted attribute in a parsed fragment.
-fn escape_attr(value: &str) -> String {
-    escape_text(value).replace('"', "&quot;")
-}
-
-/// True when `node` carries `name` with exactly `value`.
-fn attr_eq(node: &NodeRef<'_>, name: &str, value: &str) -> bool {
-    node.attr(name).is_some_and(|v| &*v == value)
-}
-
-/// `element.querySelectorAll(selector)`: descendants of `root` only, as a snapshot.
-fn select<'a>(root: &NodeRef<'a>, matcher: &Matcher) -> Vec<NodeRef<'a>> {
-    Selection::from(*root)
-        .select_matcher(matcher)
-        .nodes()
-        .to_vec()
 }
 
 #[cfg(test)]

@@ -15,11 +15,11 @@
 //! Upstream logs a count via `logDebug`; both functions return it instead, as the other ported
 //! passes do.
 
-use dom_query::{Matcher, NodeRef, Selection};
+use dom_query::{Matcher, NodeRef};
 use regex::Regex;
 use std::sync::LazyLock;
 
-use crate::dom::{class_name, compile};
+use crate::dom::{class_name, compile, select_all_optional};
 
 static DATA_AS_SPAN: LazyLock<Option<Matcher>> = LazyLock::new(|| compile("span[data-as]"));
 static BLOCK_SPAN: LazyLock<Option<Matcher>> =
@@ -55,92 +55,41 @@ fn retag(span: &NodeRef<'_>, tag: &str) {
     span.remove_all_attrs();
 }
 
-/// Convert `<span data-as="<tag>">` elements under `root` into real elements of that tag.
-///
-/// Mintlify/MDX emits these when a logical paragraph contains block-level components, to sidestep
-/// HTML's content model. Only the tags in `DATA_AS_ALLOWED` are honoured; any other value leaves
-/// the span untouched. Returns the number of spans converted.
-pub fn convert_data_as_spans(root: &NodeRef<'_>) -> usize {
-    let Some(matcher) = DATA_AS_SPAN.as_ref() else {
-        // A literal selector, so this is unreachable in practice; it keeps the pass inert rather
-        // than panicking if the selector engine ever regresses.
-        return 0;
-    };
-
-    // `Array.from(querySelectorAll(...))` is a snapshot taken before any mutation; `.to_vec()` is
-    // the same snapshot. Document order, as upstream.
-    let spans = Selection::from(*root)
-        .select_matcher(matcher)
-        .nodes()
-        .to_vec();
-
+fn retag_matching_spans<'a, T: AsRef<str>>(
+    root: &NodeRef<'a>,
+    matcher: &Option<Matcher>,
+    target: impl Fn(&NodeRef<'a>) -> Option<T>,
+) -> usize {
     let mut converted = 0;
-    for span in spans {
-        // Upstream's `!span.parentNode` guard. Renaming never detaches anything, so this cannot
-        // fire here -- kept because it is upstream's guard and costs nothing.
-        if span.parent().is_none() {
-            continue;
+    for span in select_all_optional(root, matcher) {
+        if span.parent().is_some() {
+            if let Some(tag) = target(&span) {
+                retag(&span, tag.as_ref());
+                converted += 1;
+            }
         }
-        let Some(raw) = span.attr("data-as") else {
-            continue;
-        };
-        // Lowercased but deliberately *not* trimmed, matching upstream: `data-as=" p "` is not
-        // in the allowlist and so is left as a span.
-        let target = raw.to_lowercase();
-        if !DATA_AS_ALLOWED.contains(&target.as_str()) {
-            continue;
-        }
-
-        // Note `li` in the allowlist: upstream will happily emit an `<li>` with no list around
-        // it if the source says so. Ported as-is.
-        retag(&span, &target);
-        converted += 1;
     }
     converted
 }
 
-/// Convert spans styled as block-level paragraphs under `root` into `<p>` elements.
-///
-/// Some sites (Grokipedia, for one) render paragraphs as `<span class="block ...">` with
-/// Tailwind. Those lose all structure once attributes are stripped and bare spans unwrapped, so
-/// the block intent is promoted to a real `<p>` first. A span whose text is empty or whitespace
-/// is skipped. Returns the number of spans converted.
+/// Convert known `data-as` targets, keeping the upstream lowercase-only match.
+pub fn convert_data_as_spans(root: &NodeRef<'_>) -> usize {
+    retag_matching_spans(root, &DATA_AS_SPAN, |span| {
+        span.attr("data-as")
+            .map(|raw| raw.to_lowercase())
+            .filter(|tag| DATA_AS_ALLOWED.contains(&tag.as_str()))
+    })
+}
+
+/// Convert nonempty block-styled spans to paragraphs before their styling is stripped.
 pub fn convert_block_spans(root: &NodeRef<'_>) -> usize {
-    let Some(matcher) = BLOCK_SPAN.as_ref() else {
-        return 0;
-    };
-
-    // The selector is only a cheap prefilter -- `[class*="block"]` also catches `inline-block`,
-    // `blockquote-body`, `block-xl`. The regexes below are what actually decide.
-    let spans = Selection::from(*root)
-        .select_matcher(matcher)
-        .nodes()
-        .to_vec();
-
-    let mut converted = 0;
-    for span in spans {
-        if span.parent().is_none() {
-            continue;
-        }
-
-        let style = span
-            .attr("style")
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let is_block = TW_BLOCK.is_match(&class_name(&span)) || DISPLAY_BLOCK.is_match(&style);
-        if !is_block {
-            continue;
-        }
-        // Text, not children: upstream tests `textContent`, so a block span holding only an
-        // `<img>` or an `<svg>` counts as empty and stays a span. Surprising, but ported as-is.
-        if span.text().trim().is_empty() {
-            continue;
-        }
-
-        retag(&span, "p");
-        converted += 1;
-    }
-    converted
+    retag_matching_spans(root, &BLOCK_SPAN, |span| {
+        let is_block = TW_BLOCK.is_match(&class_name(span))
+            || span
+                .attr("style")
+                .is_some_and(|style| DISPLAY_BLOCK.is_match(&style));
+        (is_block && !span.text().trim().is_empty()).then_some("p")
+    })
 }
 
 #[cfg(test)]

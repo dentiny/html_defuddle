@@ -17,6 +17,7 @@
 //!   a fresh text node holding one space -- which is why `moveWhitespaceOutside` needs no `doc`
 //!   argument in this port.
 
+use crate::text::is_js_whitespace;
 use dom_query::{Matcher, NodeRef, Selection};
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -46,15 +47,6 @@ pub enum Direction {
 pub enum Side {
     Leading,
     Trailing,
-}
-
-/// True for a character JavaScript treats as whitespace.
-///
-/// ECMAScript's WhiteSpace plus LineTerminator is Unicode `White_Space` with U+FEFF added and
-/// U+0085 (NEL) left out; Rust's `char::is_whitespace` is the exact complement on those two.
-/// Both `String.trim()` and `/\s/` -- the two constructs ported below -- use that set.
-fn is_js_whitespace(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
 /// True when `s` is empty or all JavaScript whitespace, i.e. when `!s.trim()` holds in JS.

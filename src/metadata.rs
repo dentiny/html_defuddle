@@ -21,7 +21,9 @@
 //!   document to read text would be visible to every later pass, so [`visible_text`] prunes
 //!   those subtrees during the walk instead -- same nodes, same order, no mutation.
 
-use dom_query::{Document, Matcher, NodeRef, Selection};
+use crate::dom::select_all as select_within;
+use crate::text::{is_js_whitespace, js_trim, utf16_len as js_len};
+use dom_query::{Document, Matcher, NodeRef};
 use regex::Regex;
 use serde_json::Value;
 use std::cell::RefCell;
@@ -104,43 +106,6 @@ const SELECTOR_LITERALS: [&str; 21] = [
 // ---------------------------------------------------------------------------------------------
 // JavaScript string primitives
 // ---------------------------------------------------------------------------------------------
-
-/// ECMAScript's `WhiteSpace` + `LineTerminator`, which is what `String.trim()` removes.
-///
-/// Two characters separate it from Rust's `char::is_whitespace`: U+0085 (NEL) is whitespace to
-/// Rust and *not* to JavaScript, and U+FEFF (ZWNBSP) is whitespace to JavaScript and not to Rust.
-/// Both turn up in scraped metadata, so the difference is not theoretical.
-pub(crate) fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{9}'      // TAB
-            | '\u{a}'    // LF
-            | '\u{b}'    // VT
-            | '\u{c}'    // FF
-            | '\u{d}'    // CR
-            | '\u{20}'   // SP
-            | '\u{a0}'   // NBSP
-            | '\u{feff}' // ZWNBSP
-            | '\u{2028}' // LS
-            | '\u{2029}' // PS
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-    )
-}
-
-/// `String.prototype.trim()`, which is not `str::trim()` -- see [`is_js_whitespace`].
-pub(crate) fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
-
-/// `String.prototype.length`: UTF-16 code units, not bytes and not `char`s.
-///
-/// Every length threshold in this module is upstream's, and upstream measures in code units. A
-/// byte count would reject a 40-character CJK byline from the `< 100` test at line 150; a `char`
-/// count would accept a 60-emoji string the browser sees as 120 units.
-fn js_len(s: &str) -> usize {
-    s.chars().map(char::len_utf16).sum()
-}
 
 /// The character class JavaScript's `\s` denotes, for regexes ported verbatim.
 pub(crate) const WS: &str = concat!(
@@ -657,11 +622,6 @@ fn select_all<'a>(doc: &'a Document, m: &Matcher) -> Vec<NodeRef<'a>> {
 
 fn select_first<'a>(doc: &'a Document, m: &Matcher) -> Option<NodeRef<'a>> {
     doc.select_single_matcher(m).nodes().first().copied()
-}
-
-/// `element.querySelectorAll(...)`: descendants only, in document order.
-fn select_within<'a>(node: &NodeRef<'a>, m: &Matcher) -> Vec<NodeRef<'a>> {
-    Selection::from(*node).select_matcher(m).nodes().to_vec()
 }
 
 /// `element.textContent`: every descendant text node, `<script>` and `<style>` included.

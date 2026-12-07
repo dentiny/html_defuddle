@@ -4,21 +4,13 @@
 //! this", "Comments". Upstream runs this straight after `removeEmptyElements`, which is what
 //! turns those sections into bare headings in the first place.
 
+use crate::text::is_js_whitespace;
 use dom_query::{Matcher, NodeRef, Selection};
 use std::sync::LazyLock;
 
 use crate::dom::compile;
 
 static HEADINGS: LazyLock<Option<Matcher>> = LazyLock::new(|| compile("h1, h2, h3, h4, h5, h6"));
-
-/// True for the characters JavaScript's `String.prototype.trim` strips.
-///
-/// Fidelity rather than pedantry: upstream's whole test is `nextContent.trim()`, and JS's
-/// whitespace set is not Rust's. JS trims U+FEFF -- a stray BOM mid-document is common in crawl
-/// data -- and does *not* trim U+0085, which `char::is_whitespace` reports as whitespace.
-fn is_js_whitespace(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
-}
 
 /// True when any meaningful text follows `el`, searching outward as far as `root`.
 ///

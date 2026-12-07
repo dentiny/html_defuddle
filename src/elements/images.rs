@@ -18,7 +18,9 @@
 //! html5ever lowercases every attribute name during tokenisation per the HTML spec. Porting it
 //! would be a pass that can never match anything.
 
-use dom_query::{Document, Matcher, NodeRef, Selection};
+use crate::dom::{select_all as select, select_first as query_first};
+use crate::text::escape_text;
+use dom_query::{Document, Matcher, NodeRef};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -74,20 +76,6 @@ static SRCSET_ENTRY: LazyLock<Regex> =
 static IMAGE_EXT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\.(jpg|jpeg|png|webp|gif)(\?.*)?$").unwrap());
 
-/// Every descendant of `element` matching `m`, snapshotted before any mutation.
-fn select<'a>(element: &NodeRef<'a>, m: &Matcher) -> Vec<NodeRef<'a>> {
-    Selection::from(*element).select_matcher(m).nodes().to_vec()
-}
-
-/// `querySelector`: the first descendant in document order, or `None`.
-fn query_first<'a>(element: &NodeRef<'a>, m: &Matcher) -> Option<NodeRef<'a>> {
-    Selection::from(*element)
-        .select_single_matcher(m)
-        .nodes()
-        .first()
-        .copied()
-}
-
 /// An attribute's value, or `""` -- upstream's ubiquitous `getAttribute(x) || ''`.
 fn attr(node: &NodeRef<'_>, name: &str) -> String {
     node.attr(name).map(|v| v.to_string()).unwrap_or_default()
@@ -96,14 +84,6 @@ fn attr(node: &NodeRef<'_>, name: &str) -> String {
 /// JS `String.prototype.trim`, which leaves U+0085 alone where Rust's `trim` strips it.
 fn js_trim(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() && c != '\u{85}')
-}
-
-/// Minimal escaping for a text value being written back into markup.
-fn escape_text(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 /// Minimal escaping for an attribute value being written back into markup.

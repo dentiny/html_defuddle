@@ -32,7 +32,9 @@
 //! never seen -- upstream behaves identically, because `replaceWith` on a node whose ancestor was
 //! replaced writes into the same orphaned subtree, and it counts both.
 
-use dom_query::{Matcher, NodeRef, Selection};
+use crate::dom::{parent_element, select_all as select, select_first};
+use crate::text::{escape_attr, escape_text, is_js_whitespace, js_trim};
+use dom_query::{Matcher, NodeRef};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -679,52 +681,9 @@ fn with_trailing_newline(text: &str) -> String {
 /// characters: U+0085 (NEL) is whitespace to Rust and not to JavaScript, and U+FEFF is the
 /// reverse.
 #[rustfmt::skip] // rustfmt splits the inclusive range across lines, which reads as two arms
-fn is_js_whitespace(c: char) -> bool {
-    matches!(c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' '
-        | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
-        | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
-}
-
-/// `String.prototype.trim`. Use this, never `str::trim`, wherever upstream trims.
-fn js_trim(text: &str) -> &str {
-    text.trim_matches(is_js_whitespace)
-}
-
 /// `line.slice(n)`, counting characters.
 fn slice_from(line: &str, n: usize) -> &str {
     line.char_indices().nth(n).map_or("", |(i, _)| &line[i..])
-}
-
-/// `element.querySelectorAll(selector)`: descendants of `root` only, as a snapshot.
-fn select<'a>(root: &NodeRef<'a>, m: &Matcher) -> Vec<NodeRef<'a>> {
-    Selection::from(*root).select_matcher(m).nodes().to_vec()
-}
-
-/// `element.querySelector(selector)`: the first descendant in document order.
-fn select_first<'a>(root: &NodeRef<'a>, m: &Matcher) -> Option<NodeRef<'a>> {
-    Selection::from(*root)
-        .select_single_matcher(m)
-        .nodes()
-        .first()
-        .copied()
-}
-
-/// `node.parentElement`: the parent, or `None` when it is not an element.
-fn parent_element<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
-    node.parent().filter(|p| p.is_element())
-}
-
-/// Escape `text` for use as element content in a parsed fragment.
-fn escape_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// Escape `value` for use inside a double-quoted attribute in a parsed fragment.
-fn escape_attr(value: &str) -> String {
-    escape_text(value).replace('"', "&quot;")
 }
 
 #[cfg(test)]

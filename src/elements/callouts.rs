@@ -20,7 +20,9 @@
 //! element's children. Anything else inside the aside -- a heading that is not inside
 //! `.callout-content`, say -- goes away with the element it was replacing.
 
-use dom_query::{Matcher, NodeRef, Selection};
+use crate::dom::{select_all as select, select_first};
+use crate::text::{escape_attr, js_trim};
+use dom_query::{Matcher, NodeRef};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -291,23 +293,6 @@ fn replace_with_callout(
     el.remove_from_parent();
 }
 
-/// `element.querySelectorAll(selector)`: descendants of `root` only, as a snapshot.
-fn select<'a>(root: &NodeRef<'a>, matcher: &Matcher) -> Vec<NodeRef<'a>> {
-    Selection::from(*root)
-        .select_matcher(matcher)
-        .nodes()
-        .to_vec()
-}
-
-/// `element.querySelector(selector)`: the first matching descendant in document order.
-fn select_first<'a>(root: &NodeRef<'a>, matcher: &Matcher) -> Option<NodeRef<'a>> {
-    Selection::from(*root)
-        .select_single_matcher(matcher)
-        .nodes()
-        .first()
-        .copied()
-}
-
 /// `s.charAt(0).toUpperCase() + s.slice(1)`.
 ///
 /// JS indexes UTF-16 code units: when the first character is outside the BMP, `charAt(0)` is half
@@ -324,50 +309,6 @@ fn capitalize_first(s: &str) -> String {
             out
         }
     }
-}
-
-/// `String.prototype.trim()`.
-///
-/// Not `str::trim`: that strips U+0085 (NEL), which JS keeps, and keeps U+FEFF, which JS strips.
-/// Both turn up in scraped markup, and the difference decides whether a title reads as empty and
-/// falls back to the capitalized callout type.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
-
-/// The characters covered by ECMAScript's `WhiteSpace` and `LineTerminator` productions.
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{9}'
-            | '\u{a}'
-            | '\u{b}'
-            | '\u{c}'
-            | '\u{d}'
-            | '\u{20}'
-            | '\u{a0}'
-            | '\u{1680}'
-            | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
-
-/// Escape `value` for use inside a double-quoted attribute in a parsed fragment.
-///
-/// A class token can hold a quote (`class='alert alert-"x"'`), and the type is taken straight
-/// from one, so the skeleton would otherwise be a parse error rather than an attribute.
-fn escape_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 #[cfg(test)]

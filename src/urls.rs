@@ -9,6 +9,7 @@
 //! backslash separators) are not accepted, and a non-special scheme keeps an opaque path even
 //! when it carries an authority (`git+ssh://h/a/../b` is not collapsed).
 
+use crate::text::{is_js_whitespace, js_trim};
 use dom_query::{Document, Matcher, NodeRef, Selection};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -338,30 +339,6 @@ static BASE_HREF: LazyLock<Option<Matcher>> = LazyLock::new(|| compile("base[hre
 /// transform URL may itself contain commas.
 static SRCSET_ENTRY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)(.+?)\s+(\d+(?:\.\d+)?[wx])").unwrap());
-
-/// The character class JavaScript's `\s` denotes. Not Rust's: JS excludes U+0085 NEL, which is
-/// a control rather than a space separator, and includes U+FEFF, which Rust does not.
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{9}'..='\u{d}'
-            | '\u{20}'
-            | '\u{a0}'
-            | '\u{feff}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-    )
-}
-
-/// `String.prototype.trim()`, which is not `str::trim()` -- see [`is_js_whitespace`].
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
 
 /// Rewrite every relative `href`/`src`/`srcset`/`poster` under `element` to an absolute URL.
 ///

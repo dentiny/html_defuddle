@@ -20,6 +20,7 @@ pub mod removals;
 pub mod schema_rung;
 pub mod standardize;
 pub mod streamed;
+mod text;
 pub(crate) mod tree_index;
 pub mod urls;
 

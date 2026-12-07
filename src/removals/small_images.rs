@@ -24,6 +24,7 @@
 //!
 //! `logDebug` has no counterpart here; as in `hidden.rs`, the passes return their counts instead.
 
+use crate::text::is_js_whitespace;
 use dom_query::{Document, NodeRef};
 use regex::Regex;
 use std::collections::HashSet;
@@ -76,26 +77,6 @@ static LOOKS_LIKE_LATEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\[a-zA
 /// `b64DataUrlRegex` from `elements/images.ts:10`.
 static B64_DATA_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^data:image/([^;]+);base64,").unwrap());
-
-/// ECMAScript's `StrWhiteSpace`, which drives `parseInt`/`parseFloat`'s leading trim.
-///
-/// U+0085 NEL is absent on purpose: JS does not treat it as whitespace, while Rust's
-/// `char::is_whitespace` and `str::trim` do. U+FEFF is present for the mirror-image reason.
-fn is_js_whitespace(c: char) -> bool {
-    // U+0009..U+000D is TAB, LF, VT, FF, CR -- the five ASCII members of the set.
-    matches!(c, '\u{9}'..='\u{d}' | '\u{2000}'..='\u{200a}')
-        || matches!(
-            c,
-            ' ' | '\u{a0}'
-                | '\u{1680}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-        )
-}
 
 /// The leading trim both `parseInt` and `parseFloat` perform before parsing.
 fn trim_js_whitespace_start(s: &str) -> &str {
