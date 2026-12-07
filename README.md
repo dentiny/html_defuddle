@@ -8,7 +8,7 @@ Add the crate as a path dependency in a local checkout:
 
 ```toml
 [dependencies]
-defuddle_rust = { path = "../html_defuddle/defuddle_rust" }
+defuddle_rust = { path = "../html_defuddle" }
 ```
 
 ```rust
@@ -23,7 +23,7 @@ The optional URL is the base for resolving relative links. The reported variant 
 ## Tests
 
 ```sh
-cargo test --manifest-path defuddle_rust/Cargo.toml --locked
+cargo test --locked
 ```
 
-The checked-in HTML fixtures come from upstream Defuddle. Their notice and MIT license are in [tests/fixtures/defuddle](tests/fixtures/defuddle). The vendored html5ever patch and its notices are in [defuddle_rust/vendor](defuddle_rust/vendor).
+The checked-in HTML fixtures and their upstream MIT license are in [testdata](testdata).

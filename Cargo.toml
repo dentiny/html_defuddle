@@ -1,0 +1,17 @@
+[package]
+name = "defuddle_rust"
+version = "0.1.0"
+edition = "2021"
+description = "A Rust port of Defuddle's HTML content extraction."
+license = "MIT"
+publish = false
+
+[dependencies]
+dom_query = "0.29.0"
+memchr = "2.8.3"
+regex = "1.13.1"
+serde_json = "1.0.151"
+
+[profile.release]
+lto = true
+codegen-units = 1
